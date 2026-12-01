@@ -1,0 +1,178 @@
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -84,14 +84,16 @@
+ 	 * not -- in the dark, at 32x and more, the steps from cell to cell were the noise's alone and the
+ 	 * focus went wherever it liked.
+ 	 */
++	uint32_t af_step = (cx1 > cx0 && cy1 > cy0 && (cx1 - cx0) * (cy1 - cy0) > 40000) ? 2 : 1;
++	float af_div = 2.0f * (BLOCK / af_step) * (BLOCK / af_step);
+ 	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
+ 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
+ 			uint32_t g = 0;
+ 
+-			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
++			for (uint32_t cy = by; cy < by + BLOCK; cy += af_step) {
+ 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+ 
+-				for (uint32_t cx = cx0 + bx * BLOCK; cx < cx0 + bx * BLOCK + BLOCK; cx++) {
++				for (uint32_t cx = cx0 + bx * BLOCK; cx < cx0 + bx * BLOCK + BLOCK; cx += af_step) {
+ 					int v[4];
+ 
+ 					cell(top, f->stride, cx, v);
+@@ -100,7 +102,7 @@
+ 					}
+ 				}
+ 			}
+-			here[bx] = g / (2.0f * BLOCK * BLOCK);
++			here[bx] = g / af_div;
+ 			sum += here[bx];
+ 			n++;
+ 			if (bx > 0) {
+@@ -132,11 +134,11 @@
+ 
+ 	memset(s, 0, sizeof(*s));
+ 	cell_places(f->bayer, &r, &b);
+-	for (uint32_t cy = 0; cy < cells_h; cy += 4) {
++	for (uint32_t cy = 0; cy < cells_h; cy += 8) {
+ 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+ 		float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0;
+ 
+-		for (uint32_t cx = 0; cx < cells_w; cx += 4) {
++		for (uint32_t cx = 0; cx < cells_w; cx += 8) {
+ 			int v[4], g = 0, top_v = 0;
+ 
+ 			cell(top, f->stride, cx, v);
+@@ -220,7 +222,7 @@
+ 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
+ 	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+ 	double bright = s->bright * isp->digital;
+-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
++	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : (uint32_t)(f->frame_lines_min * 1.25);
+ 	uint32_t lines, gain, frame_lines = 0;
+ 	double digital = 1;
+ 
+@@ -458,7 +460,7 @@
+ 	if (isp->turned) {
+ 		row = height - 1 - row;         /* (and each line from its end, below) */
+ 	}
+-	if (cw < width && ch < height) {
++	if (isp->zoom > 1.05f && cw < width && ch < height) {
+ 		/*
+ 		 * Magnified (the zoom): each pixel between the four cells around it. The nearest cell blown up
+ 		 * to a square of pixels showed every cell's own colour, its noise and the colours a 2x2 cell
+@@ -502,6 +504,33 @@
+ 	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+ 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+ 	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
++	int g0 = -1, g1 = -1;
++	for (int j = 0; j < 4; j++) { if (j != r && j != b) { if (g0 < 0) g0 = j; else g1 = j; } }
++	if (p.identity && !isp->lsc.on) {
++		int32_t kr = (int32_t)(p.m[0][0] * 4096.0f + 0.5f);
++		int32_t kg = (int32_t)(p.m[1][1] * 2048.0f + 0.5f);
++		int32_t kb = (int32_t)(p.m[2][2] * 4096.0f + 0.5f);
++		uint32_t prev_cx = ~0u;
++		uint8_t cr = 0, cg = 0, cb = 0;
++		uint8_t *dst = isp->turned ? rgb + 3 * (width - 1) : rgb;
++		int dst_step = isp->turned ? -3 : 3;
++		for (uint32_t x = 0; x < width; x++, at += step, dst += dst_step) {
++			uint32_t cx = (uint32_t)(at >> 16);
++			if (cx != prev_cx) {
++				int v[4], ir, ig, ib;
++				prev_cx = cx;
++				cell(top, f->stride, cx, v);
++				ir = (v[r] * kr + 2048) >> 12;
++				ig = ((v[g0] + v[g1]) * kg + 2048) >> 12;
++				ib = (v[b] * kb + 2048) >> 12;
++				cr = isp->gamma[ir < 0 ? 0 : ir > 4095 ? 4095 : ir];
++				cg = isp->gamma[ig < 0 ? 0 : ig > 4095 ? 4095 : ig];
++				cb = isp->gamma[ib < 0 ? 0 : ib > 4095 ? 4095 : ib];
++			}
++			dst[0] = cr; dst[1] = cg; dst[2] = cb;
++		}
++		return;
++	}
+ 	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
+ 
+ 	for (uint32_t x = 0; x < width; x++, at += step) {
+@@ -509,9 +538,7 @@
+ 		int v[4], g = 0;
+ 
+ 		cell(top, f->stride, cx, v);
+-		for (int j = 0; j < 4; j++) {
+-			g += j != r && j != b ? v[j] : 0;
+-		}
++		g = v[g0] + v[g1];
+ 		if (isp->lsc.on) {
+ 			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
+ 		}
+@@ -639,6 +666,39 @@
+     const struct pipe *p, uint8_t *rgb)
+ {
+ 	int w = (int)f->width;
++	if (p->identity && !isp->lsc.on) {
++		int32_t kr = (int32_t)(p->m[0][0] * 4096.0f + 0.5f);
++		int32_t kg = (int32_t)(p->m[1][1] * 4096.0f + 0.5f);
++		int32_t kb = (int32_t)(p->m[2][2] * 4096.0f + 0.5f);
++		const int *top_l = (y > 0) ? l[0] : l[2];
++		const int *mid_l = l[1];
++		const int *bot_l = (y + 1 < f->height) ? l[2] : l[0];
++		int y2 = (int)(y & 1) * 2;
++		int ch_pair = colour[y2] + colour[y2 + 1];
++		for (int x = 0; x < w; x++) {
++			int xm = x > 0 ? x - 1 : (w > 1 ? 1 : 0);
++			int xp = x + 1 < w ? x + 1 : (w > 1 ? w - 2 : 0);
++			int c0 = colour[y2 + (x & 1)];
++			int vr, vg, vb;
++			if (c0 == 1) {
++				int vh = (mid_l[xm] + mid_l[xp] + 1) >> 1;
++				int vv = (top_l[x] + bot_l[x] + 1) >> 1;
++				vg = mid_l[x];
++				if (ch_pair == 1) { vr = vh; vb = vv; } else { vb = vh; vr = vv; }
++			} else {
++				int vother = (top_l[xm] + top_l[xp] + bot_l[xm] + bot_l[xp] + 2) >> 2;
++				vg = (mid_l[xm] + mid_l[xp] + top_l[x] + bot_l[x] + 2) >> 2;
++				if (c0 == 0) { vr = mid_l[x]; vb = vother; } else { vb = mid_l[x]; vr = vother; }
++			}
++			int ir = (vr * kr + 2048) >> 12;
++			int ig = (vg * kg + 2048) >> 12;
++			int ib = (vb * kb + 2048) >> 12;
++			rgb[3 * x]     = isp->gamma[ir < 0 ? 0 : ir > 4095 ? 4095 : ir];
++			rgb[3 * x + 1] = isp->gamma[ig < 0 ? 0 : ig > 4095 ? 4095 : ig];
++			rgb[3 * x + 2] = isp->gamma[ib < 0 ? 0 : ib > 4095 ? 4095 : ib];
++		}
++		return;
++	}
+ 	float v_pos = f->height > 1 ? (float)y / (f->height - 1) : 0, gains[3] = { 1, 1, 1 };
+ 
+ 	for (int x = 0; x < w; x++) {
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1095,8 +1095,8 @@
+ enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
+ #define AF_NEAR         16              /* (off the stop at 0) */
+ #define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
+-#define AF_STEP         48
+-#define AF_FINE         12
++#define AF_STEP         64
++#define AF_FINE         16
+ 
+ struct af {
+ 	int             state;
+@@ -1141,7 +1141,7 @@
+ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const uint8_t *raw, const float window[4], bool locked)
+ {
+ 	float level, sharpness;
+-	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
++	unsigned needed = 1;      /* (in the dark, two frames to a measurement) */
+ 
+ 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
+ 		return;
+@@ -1174,7 +1174,7 @@
+ 			af->unlike = 0;
+ 			return;
+ 		}
+-		if (af->sharpness > 0 && ++af->unlike < 30) {
++		if (af->sharpness > 0 && ++af->unlike < 45) {
+ 			return;
+ 		}
+ 		af->state = AF_STEADY;

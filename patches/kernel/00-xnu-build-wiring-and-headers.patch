@@ -1,0 +1,666 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index 4b83160..ebb53f6 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -586,6 +586,13 @@ endif
+ 
+ do_build_all:: do_all
+ 
++# Built-in Apple OSS HFS+
++HAKIOS_HFS_ROOT = $(SRCROOT)/bsd/hakios_hfs
++HAKIOS_HFS_OBJS = BTree.o BTreeAllocate.o BTreeMiscOps.o BTreeNodeOps.o BTreeNodeReserve.o BTreeScanner.o BTreeTreeOps.o BTreeWrapper.o CatalogUtilities.o FileExtentMapping.o FileIDsServices.o MacOSStubs.o UnicodeWrappers.o VolumeAllocation.o hfs_attrlist.o hfs_btreeio.o hfs_catalog.o hfs_chash.o hfs_cnode.o hfs_cprotect.o hfs_endian.o hfs_extents.o hfs_fsinfo.o hfs_hotfiles.o hfs_journal.o hfs_link.o hfs_lookup.o hfs_notification.o hfs_quota.o hfs_readwrite.o hfs_resize.o hfs_search.o hfs_vfsops.o hfs_vfsutils.o hfs_vnops.o hfs_xattr.o rangelist.o hfs_encodinghint.o hfs_encodings.o hakios_hfs_iokit.o
++$(foreach o,$(HAKIOS_HFS_OBJS),$(eval $(o)_CFLAGS_ADD += -include $(HAKIOS_HFS_ROOT)/hakios_hfs_compat.h -I$(HAKIOS_HFS_ROOT) -I$(HAKIOS_HFS_ROOT)/core -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-unused-parameter -Wno-sign-conversion -Wno-conversion))
++hfs_encodings.o_CFLAGS_ADD += -Dhfs_allocated=hfs_encodings_allocated
++hfs_encodinghint.o_CFLAGS_ADD += -Dhfs_allocated=hfs_encodings_allocated
++
+ %RULES
+ 
+ include $(MakeInc_rule)
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4427401..29a33d7 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,64 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+ 
+ bsd/dev/monotonic.c optional monotonic
++# HakiOS drivers: made by tools/hakios-config.py kernel from drivers/*/conf. Edit those, not these lines.
++bsd/dev/hakios.audio.c                   standard
++bsd/dev/hakios.version.c                 standard
++bsd/dev/hakios.platform.c                standard
++bsd/dev/hakios.stubs.c                   standard
++bsd/dev/hakios.input.c                   standard
++bsd/dev/hakios.net.c                     standard
++bsd/dev/hakios.image.c                   standard
++bsd/dev/hakios.sparse.c                  standard
++bsd/dev/hakios.apfs_check.c              optional apfs
++bsd/dev/hakios.adsp.c                    optional hakios_adsp
++bsd/dev/hakios.speaker.c                 optional hakios_speaker
++bsd/dev/hakios.sound.c                   optional hakios_sound
++bsd/dev/hakios.tfa.c                     standard
++bsd/dev/hakios.guard.c                   optional hakios_sound
++bsd/dev/hakios.mic.c                     optional hakios_mic
++bsd/dev/hakios.virtio_sound.c            optional hakios_virtio_sound
++bsd/dev/hakios.bt.c                      optional hakios_bt
++bsd/dev/hakios.camera.c                  optional hakios_camera
++bsd/dev/hakios.torch.c                   optional hakios_torch
++bsd/dev/hakios.socinfo.c                 optional hakios_socinfo
++bsd/dev/hakios.adreno.c                  optional hakios_adreno
++bsd/dev/hakios.haptic.c                  optional hakios_haptic
++bsd/dev/hakios.virtio_input.c            optional hakios_virtio_input
++bsd/dev/hakios.goodix.c                  optional hakios_goodix
++bsd/dev/hakios.buttons.c                 optional hakios_buttons
++bsd/dev/hakios.qmi.c                     optional hakios_qmi
++bsd/dev/hakios.mpss.c                    optional hakios_modem
++bsd/dev/hakios.cell.c                    optional hakios_modem
++bsd/dev/hakios.nas.c                     optional hakios_modem
++bsd/dev/hakios.ipa.c                     optional hakios_modem
++bsd/dev/hakios.virtio_net.c              optional hakios_virtio_net
++bsd/dev/hakios.battery.c                 optional hakios_battery
++bsd/dev/hakios.cpufreq.c                 optional hakios_cpufreq
++bsd/dev/hakios.thermal.c                 optional hakios_thermal
++bsd/dev/hakios.pmic.c                    optional hakios_pmic
++bsd/dev/hakios.battguard.c               optional hakios_battguard
++bsd/dev/hakios.ufs.c                     optional hakios_ufs
++bsd/dev/hakios.ufshc.c                   optional hakios_ufs
++bsd/dev/hakios.virtio_blk.c              optional hakios_virtio_blk
++bsd/dev/hakios.wifi.c                    optional hakios_wifi
++bsd/dev/hakios.wlfw.c                    optional hakios_wifi
++bsd/dev/hakios.lx.c                      optional hakios_wifi
++bsd/dev/hakios.sta.c                     optional hakios_wifi
++bsd/dev/hakios.apple80211.c              optional hakios_wifi
++bsd/dev/hakios.umi_touch.c               optional hakios_umi
++bsd/dev/hakios.umi_keys.c                optional hakios_umi
++#bsd/dev/hakios.umi_rpmh.c                optional hakios_umi
++bsd/dev/hakios.umi_touch_boost.c         optional hakios_umi
++bsd/dev/hakios.umi_wifi.c                optional hakios_umi
++bsd/dev/hakios.umi_bluetooth.c           optional hakios_umi
++#bsd/dev/hakios.umi_mhi.c                 optional hakios_umi
++#bsd/dev/hakios.umi_pcie.c                optional hakios_umi
++bsd/dev/hakios.umi_camera.c              optional hakios_umi
++bsd/dev/hakios.umi_camera_dma.c          optional hakios_umi
++bsd/dev/hakios.board.c                   optional hakios_umi
++bsd/dev/hakios.display.c                 optional hakios_umi
++# end of the HakiOS drivers
+ bsd/dev/dev_perfmon.c optional config_perfmon
+ 
+ bsd/libkern/crc32.c			standard
+@@ -155,6 +213,56 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+ bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+ bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+ bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
++bsd/miscfs/apfs/apfs_deflate.c		optional apfs
++bsd/miscfs/apfs/apfs_zbitmap.c		optional apfs
++bsd/miscfs/apfs/apfs_lib.c		optional apfs
++bsd/miscfs/apfs/apfs_write.c		optional apfs
++bsd/miscfs/apfs/apfs_store.c		optional apfs
++bsd/miscfs/apfs/apfs_vfsops.c		optional apfs
++bsd/miscfs/apfs/apfs_vnops.c		optional apfs
++bsd/miscfs/ramfs/ramfs.c			optional ramfs
++
++# Built-in Apple OSS HFS+
++bsd/hakios_hfs/core/BTree.c                  optional hakios_hfs
++bsd/hakios_hfs/core/BTreeAllocate.c          optional hakios_hfs
++bsd/hakios_hfs/core/BTreeMiscOps.c           optional hakios_hfs
++bsd/hakios_hfs/core/BTreeNodeOps.c           optional hakios_hfs
++bsd/hakios_hfs/core/BTreeNodeReserve.c       optional hakios_hfs
++bsd/hakios_hfs/core/BTreeScanner.c           optional hakios_hfs
++bsd/hakios_hfs/core/BTreeTreeOps.c           optional hakios_hfs
++bsd/hakios_hfs/core/BTreeWrapper.c           optional hakios_hfs
++bsd/hakios_hfs/core/CatalogUtilities.c       optional hakios_hfs
++bsd/hakios_hfs/core/FileExtentMapping.c      optional hakios_hfs
++bsd/hakios_hfs/core/FileIDsServices.c        optional hakios_hfs
++bsd/hakios_hfs/core/MacOSStubs.c             optional hakios_hfs
++bsd/hakios_hfs/core/UnicodeWrappers.c        optional hakios_hfs
++bsd/hakios_hfs/core/VolumeAllocation.c       optional hakios_hfs
++bsd/hakios_hfs/core/hfs_attrlist.c           optional hakios_hfs
++bsd/hakios_hfs/core/hfs_btreeio.c            optional hakios_hfs
++bsd/hakios_hfs/core/hfs_catalog.c            optional hakios_hfs
++bsd/hakios_hfs/core/hfs_chash.c              optional hakios_hfs
++bsd/hakios_hfs/core/hfs_cnode.c              optional hakios_hfs
++bsd/hakios_hfs/core/hfs_cprotect.c           optional hakios_hfs
++bsd/hakios_hfs/core/hfs_endian.c             optional hakios_hfs
++bsd/hakios_hfs/core/hfs_extents.c            optional hakios_hfs
++bsd/hakios_hfs/core/hfs_fsinfo.c             optional hakios_hfs
++bsd/hakios_hfs/core/hfs_hotfiles.c           optional hakios_hfs
++bsd/hakios_hfs/core/hfs_journal.c            optional hakios_hfs
++bsd/hakios_hfs/core/hfs_link.c               optional hakios_hfs
++bsd/hakios_hfs/core/hfs_lookup.c             optional hakios_hfs
++bsd/hakios_hfs/core/hfs_notification.c       optional hakios_hfs
++bsd/hakios_hfs/core/hfs_quota.c              optional hakios_hfs
++bsd/hakios_hfs/core/hfs_readwrite.c          optional hakios_hfs
++bsd/hakios_hfs/core/hfs_resize.c             optional hakios_hfs
++bsd/hakios_hfs/core/hfs_search.c             optional hakios_hfs
++bsd/hakios_hfs/core/hfs_vfsops.c             optional hakios_hfs
++bsd/hakios_hfs/core/hfs_vfsutils.c           optional hakios_hfs
++bsd/hakios_hfs/core/hfs_vnops.c              optional hakios_hfs
++bsd/hakios_hfs/core/hfs_xattr.c              optional hakios_hfs
++bsd/hakios_hfs/core/rangelist.c              optional hakios_hfs
++bsd/hakios_hfs/hfs_encodings/hfs_encodinghint.c optional hakios_hfs
++bsd/hakios_hfs/hfs_encodings/hfs_encodings.c optional hakios_hfs
++bsd/hakios_hfs/hakios_hfs_iokit.c            optional hakios_hfs
+ 
+ bsd/miscfs/routefs/routefs_ops.c	optional routefs
+ 
+@@ -361,6 +469,7 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/pthread_kext_static.c    standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+@@ -383,6 +492,7 @@ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+ bsd/kern/kern_descrip.c			standard
+ bsd/kern/kern_guarded.c			standard
++bsd/kern/kern_minimac.c			optional config_macf
+ bsd/kern/kern_event.c			standard
+ bsd/kern/kern_control.c			optional networking
+ bsd/kern/kern_exec.c			standard
+@@ -594,3 +704,21 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
+ bsd/skywalk/packet/pbufpool.c			optional skywalk
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
++
++# lmi (Redmi K30 Pro Zoom Edition) - QCA6390 PCIe0 / MHI Wi-Fi.
++# Not hakios.* names on purpose: drivers/map only carries files of the common
++# layer, and drivers-check.py rejects anything else there. These are this
++# device's own, staged by devices/lmi/prepare.py.
++bsd/dev/umi_pcie.c                       standard
++bsd/dev/umi_mhi.c                        standard
++bsd/dev/umi_rpmh.c                       standard
++bsd/dev/lmi_wifi.c                       standard
++bsd/dev/lmi_wifi_init.c                  standard
++bsd/dev/lmi_rails.c                      standard
++bsd/dev/lmi_smmu.c                       standard
++bsd/dev/lmi_firmware.c                    standard
++
++bsd/dev/lmi-touch-shims.c                standard
++bsd/dev/hakios-band.c                    standard
++bsd/dev/lmi-touch-record.c               standard
++bsd/dev/lmi-touch.c                      standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4df41ba..7699ce7 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -147,6 +147,17 @@
+ #include <net/if_ether.h>               /* for ether_family_init() */
+ #include <net/if_gif.h>                 /* for gif_init() */
+ #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
++#include <sys/hakios.input.h>
++#include <sys/hakios.audio.h>
++extern void hakios_tl(const char *, ...) __printflike(1, 2);
++void hakios_tfa_init(void);    /* bsd/dev/hakios.tfa.c */
++#include <sys/hakios.bluetooth.h>
++#include <sys/hakios.virtio_blk.h>
++#include <sys/hakios.sparse.h>
++#include <sys/hakios.version.h>
++#if APFS
++#include <sys/hakios.apfs_check.h>
++#endif
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+ #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+ #include <netinet/flow_divert.h>        /* flow_divert_init() */
+@@ -490,7 +501,7 @@ bsd_init(void)
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
+ #endif
+ 
+-#define DEBUG_BSDINIT 0
++#define DEBUG_BSDINIT 1 /* bring-up: trace bsd_init steps (only visible with -enable_kprintf_spam) */
+ 
+ #if DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+@@ -691,6 +702,11 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
+ 
++#if HAKIOS_HFS
++	extern void hakios_hfs_register(void);
++	hakios_hfs_register();
++#endif
++
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+ 	bsd_init_kprintf("calling proc_uuid_policy_init()\n");
+@@ -976,6 +992,67 @@ bsd_init(void)
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
++		hakios_version_init();         /* kern.hakios.version, and the version in the boot log */
++		/*
++		 * Stop drawing the text console on the panel.
++		 *
++		 * Everything the userland processes write to /dev/console -- launchd's
++		 * service notices, lsd's CoreData statements, backboardd -- is painted
++		 * over the iOS screen by the video console, because nobody ever calls
++		 * PE_disable_screen() on this port: on a real iPhone the window server
++		 * does that as it takes the display over, and nothing here does.
++		 *
++		 * console_quiet=1 turns the drawing off. Logging continues to the
++		 * kernel's own buffer and to the loader's log (hakios_tl), so nothing is
++		 * lost -- only the painting stops, and the panel is left to the
++		 * framebuffer driver.
++		 */
++		{
++			/*
++			 * Unconditional now. console_quiet=1 was parsed here and never took
++			 * effect -- the drawing still happened -- so stop asking and stop
++			 * drawing: on this port nothing else ever turns the text console off,
++			 * and every line launchd or lsd writes lands on top of the iOS screen.
++			 *
++			 * The kernel's own log keeps everything (printf still records to the
++			 * message buffer and to the loader's log through hakios_tl); only the
++			 * painting on the panel stops, which is what the window server would
++			 * have done with PE_disable_screen() on a real phone.
++			 */
++			extern int hakios_console_drawing_off;
++
++			hakios_console_drawing_off = 1;
++			printf("hk: console drawing off; the panel belongs to the framebuffer\n");
++		}
++		hakios_input_init();           /* /dev/hakios-touch */
++		hakios_audio_init();           /* /dev/hakios-audio */
++		hakios_tfa_init();             /* tfa_probe=N: lmi's TFA9874 on I2C 0x34, looked at, not driven */
++		hakios_tl("hk: the audio device is made and the amplifier probe has been asked for\n");
++		{
++			/*
++			 * Eight seconds in, on a thread of its own, not here.
++			 *
++			 * The QCA6390's Wi-Fi and Bluetooth are one die with one power supply and one
++			 * antenna switch, and the radio's PCIe link is enumerated by the Wi-Fi thread
++			 * that this same code has just started. Bringing Bluetooth up beside it left
++			 * that enumeration at "UMI PCIe: enumeration failed errno = 0x10" (EBUSY) -- the
++			 * radio's firmware never loaded, and the phone found no networks at all, while
++			 * Bluetooth itself came up perfectly. The bring-up waits here until the radio is
++			 * up on its own, which is what the same die needs.
++			 */
++			extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);
++			void hakios_bluetooth_late(void *arg, int wait_result);
++			thread_t bt_thread;
++			if (kernel_thread_start(hakios_bluetooth_late, NULL, &bt_thread) == KERN_SUCCESS) {
++				thread_deallocate(bt_thread);
++			}
++		}
++		hakios_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
++		hakios_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
++#if APFS
++		/* mounts and walks /dev/rvblk0 once userland has /private/var up */
++		hakios_apfs_check_init();
++#endif
+ 	}
+ #endif /* DEVFS */
+ 
+@@ -1047,6 +1124,153 @@ bsd_init(void)
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ 	bsd_init_kprintf("done\n");
++
++	/*
++	 * Checkpoint 63: the end of the kernel's own bring-up.
++	 *
++	 * Every driver this port adds has run by this line -- the touch screen, the
++	 * GPU, the storage, the sound -- and the kernel's log holds all of what they
++	 * said, while launchd and the services have not started yet and cannot fill
++	 * the ring with their own output. It is therefore the one place where
++	 * "oem run 63" hands a complete log back to the loader.
++	 *
++	 * The numbers below 63 are not this port's: 1..21 and 30..44 come from
++	 * start.s and arm_init.c and stop before or just after cpu_bootstrap(), where
++	 * the log is still empty. The author of the lmi port uses 63 for this same
++	 * purpose (its loader advertises checkpoints up to and including 63).
++	 */
++	{
++		/*
++		 * Give the drivers started above time to say something before the log
++		 * is handed over.
++		 *
++		 * Everything this port adds runs on its own thread: the touch driver
++		 * waits 20 ms for the panel's power, 5 ms after reset, 200 ms for the
++		 * chip to come up and then polls a supply while it settles -- about
++		 * half a second before its first useful line, and the GPU takes longer
++		 * still. Reaching checkpoint 63 the instant this function returns would
++		 * hand the loader a log whose last line is "LMI_TOUCH_BEGIN".
++		 *
++		 * Three seconds is enough for the touch panel to report its chip id and
++		 * for the GPU to get through the steps that fail early, and it is short
++		 * enough that a failing driver still stops the run rather than waiting
++		 * for a thread that will never speak.
++		 */
++		extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);
++		extern void loader_checkpoint(uint64_t n);
++		uint32_t want = 0;
++
++		/*
++		 * Only when the run asked for it.
++		 *
++		 * loader_checkpoint() hands the processor back to the loader the moment
++		 * the number matches, and nothing after it in this thread runs -- including
++		 * bsdinit_task, which is what starts launchd. A run that comes back to
++		 * "STOPPED AT CHECKPOINT 63" therefore never reaches the desktop, which is
++		 * what happened once the number arrived on the loader's own line.
++		 *
++		 * The argument is lmi_chk=63 for a run whose log is the point, and absent
++		 * for a run that should go on to the system. The sleep is inside the same
++		 * condition: it exists to let the drivers say something before the log is
++		 * taken, and costs nothing on a normal boot.
++		 */
++		/*
++		 * Checkpoint 63: the end of the kernel's own bring-up.
++		 *
++		 * loader_checkpoint() itself compares against the number the loader put in
++		 * its stub slot and does nothing when it differs, so this is only reached
++		 * when the run asked for 63 -- "oem run 63". The wait lets the drivers
++		 * that run on their own threads (touch, GPU, display) say something before
++		 * the log is handed over.
++		 */
++		/*
++		 * Only when the run asks for it, and then long enough to be useful.
++		 *
++		 * loader_checkpoint() hands the processor back to the loader the moment the
++		 * number matches, and nothing after it in this thread runs -- bsdinit_task
++		 * included, which is what starts launchd. A normal boot must not stop here,
++		 * so the number never arrives unless lmi_chk=63 is on the command line;
++		 * the ten seconds are for the runs that do want the log, because the
++		 * display's presenter only starts putting frames up once launchd and the
++		 * window server are running.
++		 */
++		/*
++		 * Checkpoint 63, only when a run asks for it.
++		 *
++		 * loader_checkpoint() hands the processor back to the loader the moment the
++		 * number matches, and nothing after it in this thread runs -- bsdinit_task
++		 * included, which is what starts launchd. A normal run must not stop here,
++		 * so the number only arrives with lmi_chk=63 on the command line (which the
++		 * lmi loader's own fixed line never has, so in practice this is off).
++		 *
++		 * The wait is for the runs that do want the log: the display's presenter,
++		 * the touch driver and the radio all run on threads of their own and had
++		 * not said anything three seconds in.
++		 */
++		/*
++		 * Unconditional again: this is the build for reading logs back.
++		 *
++		 * It was made conditional on lmi_chk=63 so that a run could stay up; that
++		 * made oem run 63 return at once and there was no log at all -- and the
++		 * loader here writes its own command line, so lmi_chk could never have
++		 * arrived anyway. When a run has to stay up, this whole block is what to
++		 * take out, not what to gate.
++		 */
++		(void)want;
++		/*
++		 * This is what decides whether a run ends or keeps going -- not this code,
++		 * and not this delay: the number oem run was given.
++		 *
++		 * loader_checkpoint() hands the processor back to the loader only when the
++		 * number it is given is the one the loader is waiting for:
++		 *
++		 *   oem run 63    the loader's checkpoint is 63, so this matches and the
++		 *                 system stops here, ten seconds in, with its log
++		 *   oem run       the loader takes the checkpoint from the payload (0), so
++		 *                 nothing matches, nothing is handed back, and the system
++		 *                 goes on running
++		 *
++		 * (flashboot.c: have_cp is set only when the argument begins with a digit,
++		 * otherwise run_kernel() falls back to pi.checkpoint.)
++		 *
++		 * A run that looked frozen -- the panel on its last frame, the touch marks
++		 * still answering -- was a run given "63". The delay is what gives the log
++		 * something to say; the number is what decides whether the log goes back.
++		 */
++		/*
++		 * A number the loader never hands out: 99 is not in what it will give
++		 * (1,2,3,4,5,10,11,30,31,32 -- and 63, which it takes but does not list), so
++		 * this run keeps the processor and the system goes on. The ten seconds are
++		 * spent either way, so the log has as much to say as a diagnostic run's does.
++		 */
++		/* 90 s instead of 10: bluetoothd needs longer than ten seconds to reach the
++		 * H4 endpoint (it does a dozen XPC lookups first), and the kernel's own
++		 * log is what shows whether it got there. The panel keeps drawing and the
++		 * daemons keep starting during the wait. */
++		/* 40 s: the interface-field scan needs more than the ten seconds that were enough for the
++		 * rest of the bring-up; non-live runs have always come back at whatever this is. */
++		/* ten seconds: long enough for the camera's own stage (cam_after) and short enough that
++		 * iOS's output has not swept the loader's log by the time it is handed back. */
++		delay_for_interval(10, 1000000000u);
++		loader_checkpoint(63);
++	}
++}
++
++/*
++ * Bluetooth, once the radio is up (see the call site in bsd_init()).
++ */
++void
++hakios_bluetooth_late(void *arg, int wait_result)
++{
++	extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);
++	extern void umi_bluetooth_init(void);
++	extern void hakios_wifi_wait_for_bt_gate(unsigned timeout_seconds);
++	(void)arg;
++	(void)wait_result;
++	hakios_wifi_wait_for_bt_gate(25);
++	delay_for_interval(300, 1000000u);
++	umi_bluetooth_init();
++	thread_terminate(current_thread());
+ }
+ 
+ void
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 6bf58c3..6cf9548 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -4458,6 +4458,11 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
+ 					fcnp->cn_flags |= CN_SECLUDE_RENAME;
+ 					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 				}
++			} else if (_err == ENOTSUP && flags == VFS_RENAME_SWAP &&
++			    *tvpp != NULLVP &&
++			    vnode_isreg(*fvpp) && vnode_isreg(*tvpp) &&
++			    (*fvpp)->v_mount == (*tvpp)->v_mount) {
++				_err = VNOP_EXCHANGE(*fvpp, *tvpp, 0, ctx);
+ 			}
+ 		} else {
+ 			_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+diff --git a/config/MASTER b/config/MASTER
+index 07147cb..e0fdc66 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -113,6 +113,9 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+ #	4.4 filesystems
+ #
+ options		MOCKFS		# Boot from an executable	# <mockfs>
++options		HAKIOS_HFS	# Built-in Apple OSS HFS+	# <hakios_hfs>
++options		APFS		# Apple File System, read only	# <apfs>
++options		RAMFS		# Read-write filesystem in memory	# <ramfs>
+ options		FIFO		# fifo support			# <fifo>
+ options		FDESC		# fdesc_fs support		# <fdesc>
+ options		DEVFS		# devfs support			# <devfs>
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 1ed75ee..ca46ac6 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -16,15 +16,15 @@
+ #  Standard Apple OS Configurations:
+ #  -------- ----- -- ---------------
+ #
+-#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_requires_u32_munging nos_arm_pmap nos_arm_asm ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug ]
+ #  BSD_BASE =       [ mach_bsd psynch config_proc_uuid_policy config_personas ]
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel ]
+-#  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+-#  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump config_vnguard ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs mockfs ramfs apfs hakios_hfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
+@@ -50,8 +50,8 @@
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp kperf kpc ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
+-#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_iotrace]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_iotrace]
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_service_port_info ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
+@@ -70,10 +70,10 @@
+ #  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
+ #  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
+ #  BASE =           [ MULTIPATH PF VPN ]
+-#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE             SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE ]
+-#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV     ]
+-#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG               SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY_DEBUG   ]
+-#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   SECURITY_DEV     ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE             SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE HAKIOS_DRIVERS ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV HAKIOS_DRIVERS     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG               SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY_DEBUG HAKIOS_DRIVERS   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   SECURITY_DEV HAKIOS_DRIVERS     ]
+ #
+ ######################################################################
+ #
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 5fb0a52..71f8bff 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -79,6 +79,19 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+ 
+ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
++iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
++iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
++iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
++# HakiOS drivers: made by tools/hakios-config.py kernel from drivers/*/conf. Edit those, not these lines.
++iokit/Kernel/hakios.stubs.cpp            optional iokitcpp
++iokit/Kernel/hakios.gpu.cpp              optional hakios_adreno iokitcpp
++iokit/Kernel/hakios.battery.cpp          optional hakios_battery iokitcpp
++iokit/Kernel/hakios.wlan.cpp             optional hakios_wifi iokitcpp
++iokit/Kernel/hakios.bluetooth.cpp        optional hakios_umi iokitcpp
++iokit/Kernel/hakios.backlight.cpp        optional hakios_umi iokitcpp
++# end of the HakiOS drivers
++iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
++iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp
+--- a/bsd/sys/hakios.display.h
++++ b/bsd/sys/hakios.display.h
+@@ -20,6 +20,13 @@
+ 	uint64_t line_ns, frame_ns;
+ };
+ 
++int hakios_display_regs_start(void);                          /* 1 when the block is mapped and clocked (no scan) */
++int hakios_display_brightness_dbv(uint32_t level);            /* the panel's DCS level, 0..0x7ff: 1 when told */
++int hakios_display_brightness(int permille);                  /* the same by per mille (a sysctl) */
++int hakios_display_brightness_get(void);
++int hakios_display_panel_power(int on);                       /* DCS 0x29 (on) / DCS 0x28 (off): 1 when told */
++void hakios_display_set_active(int on);
++int hakios_display_is_active(void);
+ int hakios_display_scan_start(void);                           /* 1 when the scan can be read */
+ const struct hakios_display_scan *hakios_display_scan(void);  /* NULL without */
+ uint32_t hakios_display_line(uint32_t *frame);                 /* the line being sent now (and the frame's number) */
+--- a/bsd/sys/hakios.input.h
++++ b/bsd/sys/hakios.input.h
+@@ -38,6 +38,8 @@
+ #ifdef KERNEL
+ /* For drivers; not from interrupt context. */
+ void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
++void hakios_cpufreq_note_input(uint32_t type);
++void hakios_cpufreq_note_wake(void);
+ void hakios_input_init(void);
+ void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+@@ -75,6 +77,10 @@
+ void hakios_battery_report(const struct hakios_battery_state *state);
+ void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/hakios.net.h */
+ void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
++int hakios_cpufreq_top(uint32_t domain);
++uint32_t hakios_cpufreq_khz(uint32_t domain, int row);
++void hakios_cpufreq_cap(uint32_t domain, int row);
++void hakios_thermal_init(void);
+ void hakios_adreno_init(void);         /* boot-arg adreno=N: the first N steps of waking the phone's GPU */
+ void hakios_adreno_quiesce(void);      /* on the way back to the loader: the GPU block stopped, out of our memory */
+ void hakios_adreno_stop(void);         /* before that, where the ending is no panic's: the GPU given back in order */
+@@ -88,6 +94,7 @@
+ uint32_t hakios_wifi_option(const char *name);                         /* a boot-arg's number, or what wifi=1 stands for */
+ const uint8_t *hakios_wifi_file(const char *name, uint64_t *size);     /* a file of fw/ in the small image, in place */
+ bool hakios_wlfw_exchange(uint32_t step);                              /* step 15 of wifi_step=N: hakios.wlfw.c */
++bool hakios_wlfw_query(uint32_t step);                                 /* UMI: query WLFW capabilities without downloading board data */
+ bool hakios_wlfw_registers(uint64_t *address, uint32_t *size, bool *mission); /* ... and what it learnt for step 16 */
+ void hakios_wlfw_stop(uint32_t step);                                  /* ... and its end, before the DSP is stopped */
+ void hakios_wifi_quiesce(void);        /* on the way back to the loader: the Wi-Fi DSP, if it still runs, shut down */
+@@ -99,7 +106,17 @@
+ bool hakios_wifi_dsp_is_up(void);      /* the DSP that runs the radio's firmware has been started and has a link */
+ const uint8_t *hakios_wifi_driver_file(const char *name, uint64_t *size);     /* a file by the name Linux has for it */
+ bool hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address); /* memory shown to the radio */
++bool hakios_wifi_radio_map_at(uint64_t physical, uint64_t size, unsigned long long address); /* memory shown at a stock IOVA */
+ bool hakios_wifi_radio_msi(unsigned long long *address, uint32_t *data, uint32_t *first_spi); /* where the radio raises its interrupts */
++int hakios_wifi_umi_smmu_test(void); /* gated UMI diagnostic, PCIe bus mastering must remain off */
++bool umi_wifi_is_board(void);
++bool umi_wifi_normal_session(void);
++void umi_wifi_stop(void);
++void umi_wifi_quiesce(void);
++/* The gated action runs under an owned, verified context. It must hold the
++ * endpoint in reset before returning, including on error. Buffers stay wired. */
++int hakios_wifi_umi_smmu_run(int (*action)(void *), void *context);
++void hakios_wifi_umi_smmu_quiesce(void); /* panic path, only after endpoint reset */
+ bool hakios_wifi_radio_address(uint8_t *address);      /* the radio's own address (boot-arg wifi_mac), if one was given */
+ /* the network to join (fw/network of the small image): name and passphrase, buffer sizes in and lengths out */
+ bool hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length);
+--- a/bsd/sys/hakios.bluetooth.h
++++ b/bsd/sys/hakios.bluetooth.h
+@@ -64,7 +64,7 @@
+ }
+ /* Hastings/WCN3991+ tag 17 puts baud in byte 1; Rome used byte 2.
+  * Validate all records before changing anything. Preserve the adjacent flags. */
+-static inline int hakios_bt_qca6390_nvm_prepare(uint8_t *data, size_t n)
++static inline int hakios_bt_qca6390_nvm_prepare(uint8_t *data, size_t n, uint8_t baud_index)
+ {
+     if (n < 4 || data[0] != 2 ||
+         ((uint32_t)data[1] | (uint32_t)data[2] << 8 | (uint32_t)data[3] << 16) != n - 4)
+@@ -82,7 +82,7 @@
+         off += 12 + len;
+     }
+     if (!hci) return -1;
+-    data[hci + 1] = 0; /* QCA_BAUDRATE_115200 */
++    data[hci + 1] = baud_index; /* enum qca_baudrate: 0 115200, 10 921600; kept after the controller's reset */
+     return 0;
+ }
+ #endif
+--- a/bsd/sys/hakios.lx.h
++++ b/bsd/sys/hakios.lx.h
+@@ -25,6 +25,9 @@
+  * reading it slow. NULL when there is none; never given back.
+  */
+ void	*lx_os_radio_memory(unsigned long size, unsigned long long *address);
++void	*lx_os_radio_memory_at(unsigned long size, unsigned long long address);
++/* UMI's preallocated stock WLAN regions: DDR=1, M3=3, CAL=4. */
++int	 lx_os_radio_firmware_memory(unsigned type, unsigned long size, void **memory, unsigned long long *address);
+ void	*lx_os_map_registers(unsigned long long physical, unsigned long size);	/* never unmapped */
+ 
+ /* ---- saying things ---- */
+@@ -56,6 +59,7 @@
+ int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
+ /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
+ int	 lx_os_rproc_boot(void);
++void	 lx_os_rproc_shutdown(void);
+ /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
+ int	 lx_os_radio_address(unsigned char *address);
+ /*
+--- a/bsd/sys/hakios.qrtr.h
++++ b/bsd/sys/hakios.qrtr.h
+@@ -39,6 +39,8 @@
+ 	int (*send)(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length);
+ 	/* Tell this port's `server` callback about the servers of that service, now and from now on; 0, or an errno. */
+ 	int (*lookup)(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
++	/* Let a polled transport service its receive path for up to `timeout_ms`; optional. */
++	int (*poll)(struct hakios_qrtr_port *port, uint32_t timeout_ms);
+ 	/* No callback comes after this has returned. */
+ 	void (*close)(struct hakios_qrtr_port *port);
+ };

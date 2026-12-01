@@ -80,9 +80,10 @@
 ├─ LICENSE.APSL                    # XNU 派生部分协议（APSL 2.0）
 ├─ NOTICE.md                       # 上游源码与第三方开源许可声明
 ├─ patches/                        # 内核、加载器与用户态源码补丁
-│   ├─ kernel/                     # display / backlight / buttons / battery / wifi / bt / tfa / camera / ufs / hfs-j-ioctl
-│   ├─ loader/                     # screenshot 修复、cp61/cp64、misc BCB 清理、darwin 分区校验
-│   └─ userland/                   # inject.c（亮度字典修复、FPFS hook）、init.c、var_store.c、ISP 优化
+│   ├─ kernel/                     # display / backlight / buttons / battery / wifi / bt / tfa / camera / ufs / hfs-j-ioctl / build wiring
+│   ├─ loader/                     # screenshot 修复、cp61/cp64、misc BCB 清理、UEFI GPTW 写入
+│   ├─ uefi/lmiPkg/                # lmi Project Mu / Silicium 平台纯文本配置（不含闭源 DXE 二进制）
+│   └─ userland/                   # inject.c（亮度字典修复）、fpfix.c（FPFS hook）、ISP/AF 加速补丁、蓝牙启动工具
 ├─ tools/                          # userdata-carve.py、f2fs-resize.c、UEFI GPTW 打包脚本等
 ├─ flasher/                        # Windows 刷机工具源码（app.py、core/、ui/、tests/）
 └─ docs/                           # 无损缩容、UEFI 写盘、baseband_guard 排障与系统构建指南

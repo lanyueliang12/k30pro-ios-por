@@ -1,0 +1,718 @@
+--- a/bsd/dev/umi_rpmh.c
++++ b/bsd/dev/umi_rpmh.c
+@@ -54,10 +54,26 @@
+ static vm_offset_t rh_rsc, rh_tcs, rh_db, rh_gic;
+ static uint32_t rh_db_size;
+ static unsigned rh_ncpt;
+-static unsigned rh_lock;
+ static bool rh_poisoned;
+ static uint32_t rh_uncertain_irq;
+ 
++/* Share hakios_rsc_lock with ADSP/MPSS across all TCS0..7 and ARC callers. */
++static bool
++rh_lock_acquire(void)
++{
++	if (ml_get_interrupts_enabled()) {
++		lck_mtx_lock(&hakios_rsc_lock);
++		return true;
++	}
++	return lck_mtx_try_lock(&hakios_rsc_lock);
++}
++
++static void
++rh_lock_release(void)
++{
++	lck_mtx_unlock(&hakios_rsc_lock);
++}
++
+ static uint32_t
+ rh_read(vm_offset_t base, uint32_t off)
+ {
+@@ -216,6 +232,124 @@
+ 	return 0;
+ }
+ 
++/* Command DB identifiers are fixed-width keys, not seven-character C strings. */
++int umi_rpmh_camera_arc_lookup(const char *res, uint32_t level, uint32_t *addr, uint32_t *selector);
++static int rh_arc_lookup_locked(const char *res, uint32_t level, uint32_t *addr, uint32_t *selector);
++int
++umi_rpmh_camera_arc_lookup(const char *res, uint32_t level, uint32_t *addr, uint32_t *selector)
++{
++	int rc;
++
++	if (!res || !addr || !selector) {
++		return EINVAL;
++	}
++	*addr = *selector = 0;
++	if (!rh_lock_acquire()) {
++		return EBUSY;
++	}
++	rc = rh_arc_lookup_locked(res, level, addr, selector);
++	rh_lock_release();
++	return rc;
++}
++
++static int
++rh_arc_lookup_locked(const char *res, uint32_t level, uint32_t *addr, uint32_t *selector)
++{
++	uint32_t key[2] = {0};
++	unsigned len = 0, matches = 0;
++	if (!res || !addr || !selector) return EINVAL;
++	*addr = *selector = 0;
++	while (len < 8 && res[len]) {
++		key[len >> 2] |= (uint32_t)(uint8_t)res[len] << (8 * (len & 3));
++		++len;
++	}
++	if (!len || res[len]) return EINVAL;
++	int rc = rh_map();
++	if (rc) goto out;
++	for (unsigned s = 0; s < 8; ++s) {
++		uint32_t h = 8 + 16*s;
++		uint32_t base = RH_DB_HEADER + rh_db16(h+2), aux = RH_DB_HEADER + rh_db16(h+4);
++		unsigned count = rh_db16(h+6);
++		if (rh_db16(h) != 3) continue;
++		if ((base & 3) || !rh_range(base, RH_DB_ENTRY * count)) { rc = EINVAL; goto out; }
++		for (unsigned i = 0; i < count; ++i) {
++			uint32_t e = base + RH_DB_ENTRY*i;
++			if (rh_read(rh_db,e) != key[0] || rh_read(rh_db,e+4) != key[1]) continue;
++			uint32_t address = rh_read(rh_db,e+16), a = aux + rh_db16(e+22);
++			unsigned n = rh_db16(e+20), pos = ~0u, prev = 0;
++			if ((address >> 16) != 3 || (address & 3) || (a & 1) || (n & 1) || n < 2 || n > 64 || !rh_range(a,n)) { rc = EINVAL; goto out; }
++			for (unsigned j = 0; j < n/2; ++j) {
++				unsigned v = rh_db16(a+2*j);
++				if (j && !v) break;
++				if ((!j && v) || v < prev) { rc = EINVAL; goto out; }
++				if (pos == ~0u && v >= level) pos = j;
++				prev = v;
++			}
++			if (pos == ~0u) { rc = ERANGE; goto out; }
++			if (matches && (*addr != address || *selector != pos)) { rc = EINVAL; goto out; }
++			++matches; *addr = address; *selector = pos;
++		}
++	}
++	rc = matches ? 0 : ENOENT;
++out:
++	if (rc) *addr = *selector = 0;
++	return rc;
++}
++
++/* Diagnostics: every ARC command-db entry with its address and level table.
++ * Read-only; the level tables are what the RSC accepts for ARC rails. */
++void
++umi_rpmh_camera_arc_dump(void)
++{
++	if (!rh_lock_acquire()) {
++		return;
++	}
++	if (rh_map()) {
++		goto out;
++	}
++	for (unsigned s = 0; s < 8; ++s) {
++		uint32_t h = 8 + 16 * s;
++		uint32_t base = RH_DB_HEADER + rh_db16(h + 2), aux = RH_DB_HEADER + rh_db16(h + 4);
++		unsigned count = rh_db16(h + 6);
++
++		if (rh_db16(h) != 3) {
++			continue;
++		}
++		if ((base & 3) || !rh_range(base, RH_DB_ENTRY * count)) {
++			continue;
++		}
++		for (unsigned i = 0; i < count; ++i) {
++			uint32_t e = base + RH_DB_ENTRY * i;
++			uint32_t k0 = rh_read(rh_db, e), k1 = rh_read(rh_db, e + 4);
++			char key[9];
++			uint32_t address = rh_read(rh_db, e + 16);
++			uint32_t a = aux + rh_db16(e + 22);
++			unsigned n = rh_db16(e + 20);
++
++			for (unsigned b = 0; b < 4; ++b) {
++				key[b] = (char)((k0 >> (8 * b)) & 0xff);
++				key[4 + b] = (char)((k1 >> (8 * b)) & 0xff);
++			}
++			key[8] = 0;
++			for (unsigned b = 0; b < 8; ++b) {
++				if (key[b] < 32 || key[b] > 126) key[b] = '?';
++			}
++			printf("UMI RPMH: arc s%u/%u key='%s' addr=%#x aux=%u n=%u\n",
++			    s, i, key, address, rh_db16(e + 22), n);
++			if ((a & 1) || (n & 1) || !rh_range(a, n)) {
++				continue;
++			}
++			printf("UMI RPMH: arc s%u/%u levels:", s, i);
++			for (unsigned j = 0; j < n / 2 && j < 14; ++j) {
++				printf(" %u", rh_db16(a + 2 * j));
++			}
++			printf("\n");
++		}
++	}
++out:
++	rh_lock_release();
++}
++
+ static bool
+ rh_free(unsigned t)
+ {
+@@ -352,28 +486,26 @@
+ 	return 0;
+ }
+ 
+-static int
+-rh_send_state(uint32_t address, unsigned mv, bool set_ldo_mode, bool enable)
++static void
++rh_clear_uncertain_locked(void)
+ {
+-	/* Share the sequencer lock with ADSP/MPSS. Panic cleanup cannot wait for
+-	 * a mutex held by another stopped CPU.
+-	 */
+-	if (ml_get_interrupts_enabled()) lck_mtx_lock(&hakios_rsc_lock);
+-	else if (!lck_mtx_try_lock(&hakios_rsc_lock)) return EBUSY;
+-	int error = rh_send_state_locked(address, mv, set_ldo_mode, enable);
+ 	if (rh_poisoned && rh_uncertain_irq) {
+ 		uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
+-		if (irq_en != 0xffffffffu) (void)rh_sync(RH_IRQ_EN, irq_en & ~rh_uncertain_irq);
++		if (irq_en != 0xffffffffu) {
++			(void)rh_sync(RH_IRQ_EN, irq_en & ~rh_uncertain_irq);
++		}
++	}
++	if (!rh_poisoned) {
++		rh_uncertain_irq = 0;
+ 	}
+-	if (!rh_poisoned) rh_uncertain_irq = 0;
+-	lck_mtx_unlock(&hakios_rsc_lock);
+-	return error;
+ }
+ 
+ static int
+-rh_send(uint32_t address, unsigned mv, bool set_ldo_mode)
++rh_send_locked(uint32_t address, unsigned mv, bool set_ldo_mode, bool enable)
+ {
+-	return rh_send_state(address, mv, set_ldo_mode, true);
++	int error = rh_send_state_locked(address, mv, set_ldo_mode, enable);
++	rh_clear_uncertain_locked();
++	return error;
+ }
+ 
+ /* Camera owns these three PM8009 supplies. Wi-Fi, Bluetooth and touch use
+@@ -381,29 +513,260 @@
+  * Values are the actual Android rear-1x startup requests, including L1's
+  * PMIC voltage-step rounding to 1104 mV.
+  */
++/*
++ * The MMCX rail, as a level: the camera's power domain (titan-top) cannot be switched on until
++ * this rail is up, and writing its GDSCR before the rail answers is a fault that takes the phone
++ * down. The Mi 10 port votes level 64 (its lowest) before it touches the domain.
++ */
++/*
++ * The boot loader's own list of what RPMh can switch (the device tree's reserved-memory
++ * cmd_db@80860000). The resource lookup this file grew up with does not find mmcx.lvl on this
++ * board, while the GPU driver's parse of the same table does find cx.lvl -- so that parse is used
++ * here as well, and the level vote has an address to send to.
++ */
++#define RP_CMD_DB_PHYS  0x80860000UL
++#define RP_CMD_DB_SIZE  0x20000UL
++
++struct rp_cmd_db_slave {
++	uint16_t id, header_offset, data_offset, count, version, reserved[3];
++};
++struct rp_cmd_db_header {
++	uint32_t version;
++	uint8_t magic[4];
++	struct rp_cmd_db_slave slave[8];
++	uint32_t checksum, reserved;
++	uint8_t data[];
++};
++struct rp_cmd_db_entry {
++	char id[8];
++	uint32_t priority[2];
++	uint32_t address;
++	uint16_t length, offset;
++};
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, int);
++
++static uint32_t
++rp_cmd_db_address(const char *name)
++{
++	const struct rp_cmd_db_header *db = (const struct rp_cmd_db_header *)ml_io_map_unmappable(RP_CMD_DB_PHYS,
++	    RP_CMD_DB_SIZE, 0);
++	char id[8] = { 0 };
++
++	if (db == NULL) {
++		return 0;
++	}
++	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
++		printf("UMI RPMH: cmd-db magic is not the one expected\n");
++		return 0;
++	}
++	strlcpy(id, name, sizeof(id));
++	for (unsigned sl = 0; sl < 8; sl++) {
++		const struct rp_cmd_db_slave *slave = &db->slave[sl];
++		const struct rp_cmd_db_entry *entry;
++
++		if (slave->id == 0 || slave->count > 512) {
++			continue;
++		}
++		entry = (const struct rp_cmd_db_entry *)(db->data + slave->header_offset);
++		for (unsigned i = 0; i < slave->count; i++) {
++			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
++				return entry[i].address;
++			}
++		}
++	}
++	return 0;
++}
++
++/*
++ * A level resource (mmcx.lvl, cx.lvl, gfx.lvl): one command, the level index at the resource's own
++ * address. Unlike a vreg there is no enable register after it -- writing one, which the vreg path
++ * does, lands on somebody else's word.
++ */
++/* One raw command in a dedicated ACTIVE TCS, with the same completion and drain
++ * protocol as rh_send_state_locked(). ARC level resources (cx.lvl, mmcx.lvl) take
++ * the level itself as command data and have no PMIC5 voltage offsets. */
++static int
++rh_send_level_locked(uint32_t address, uint32_t level)
++{
++	int chosen = -1;
++
++	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
++		if (rh_free(t)) {
++			chosen = (int)t;
++			break;
++		}
++	}
++	if (chosen < 0) {
++		printf("UMI RPMH: level %#x: no empty idle ACTIVE TCS\n", address);
++		return EBUSY;
++	}
++	unsigned t = (unsigned)chosen;
++	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
++	uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
++	uint32_t inherited_control = rh_read(rh_tcs, b + RH_CONTROL);
++
++	if (irq_en == 0xffffffffu || !rh_free(t)) {
++		return EBUSY;
++	}
++	rh_uncertain_irq = bit;
++	if (!rh_sync(RH_IRQ_EN, irq_en & ~bit)) {
++		rh_poisoned = true;
++		return EIO;
++	}
++	if (!rh_free(t)) {
++		(void)rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit));
++		return EBUSY;
++	}
++	rh_poisoned = true;
++	if (!rh_sync(b + RH_MSGID, RH_WRITE_ACK) || !rh_sync(b + RH_ADDR, address) ||
++	    !rh_sync(b + RH_DATA, level) || !rh_sync(b + RH_WAIT, 1u) ||
++	    !rh_sync(b + RH_ENABLE, 1u) || !rh_sync(b + RH_CONTROL, 0)) {
++		return EIO;
++	}
++	bool latch_irq = rh_gic && (rh_read(rh_gic, 0x84) & (1u << 5)) &&
++	    !(rh_read(rh_gic, 0x104) & (1u << 5)) && !(rh_read(rh_gic, 0xc08) & (2u << 10));
++	if (latch_irq && !rh_sync(RH_IRQ_EN, rh_read(rh_tcs, RH_IRQ_EN) | bit)) {
++		return EIO;
++	}
++	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
++	uint32_t irq = 0, idle = 0, status = 0;
++	bool done = false, progress = false;
++	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
++		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
++		idle = rh_read(rh_tcs, b + RH_STATUS);
++		status = rh_read(rh_tcs, b + RH_CMD_STATUS);
++		bool complete = status != 0xffffffffu &&
++		    (status & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
++		progress |= idle == 0 || !complete;
++		if (idle && idle != 0xffffffffu && irq != 0xffffffffu &&
++		    ((irq & bit) || progress) && complete) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	printf("UMI RPMH: level TCS%u addr=%#x data=%#x done=%d idle=%#x status=%#x progress=%d\n",
++	    t, address, level, done, idle, status, progress);
++	if (!done) {
++		printf("UMI RPMH: level timeout; TCS quarantined, IRQ remains masked; no retry\n");
++		return ETIMEDOUT;
++	}
++	if (!rh_sync(RH_IRQ_EN, rh_read(rh_tcs, RH_IRQ_EN) & ~bit) ||
++	    !rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, inherited_control) ||
++	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
++		return EIO;
++	}
++	rh_write(rh_tcs, RH_IRQ_CLEAR, bit);
++	if (rh_read(rh_tcs, RH_IRQ_STATUS) & bit) {
++		return EIO;
++	}
++	rh_poisoned = false;
++	rh_uncertain_irq = 0;
++	return 0;
++}
++
++int
++umi_rpmh_level(const char *resource, uint32_t level)
++{
++	uint32_t address = 0;
++	int error = 0;
++
++	if (!rh_lock_acquire()) {
++		return EBUSY;
++	}
++	if (rh_poisoned) {
++		error = EIO;
++		goto out;
++	}
++	error = rh_map();
++	if (!error) {
++		error = rh_lookup(resource, &address);
++	}
++	if (error || address == 0) {
++		address = rp_cmd_db_address(resource);
++		error = address != 0 ? 0 : EINVAL;
++		printf("UMI RPMH: level %s looked up in cmd-db -> %#x error=%d\n", resource, address, error);
++	}
++	if (error || address == 0) {
++		uint32_t arc_sel = 0;
++
++		/* mmcx.lvl exists only as an ARC entry, not as a VRM resource. */
++		error = rh_arc_lookup_locked(resource, level, &address, &arc_sel);
++		printf("UMI RPMH: level %s looked up in cmd-db arc -> %#x selector=%u error=%d\n",
++		    resource, address, arc_sel, error);
++		if (error) {
++			goto out;
++		}
++	}
++	if (error) {
++		goto out;
++	}
++	error = rh_send_level_locked(address, level);
++	if (!error) {
++		printf("UMI RPMH: level %s = %u sent (addr %#x)\n", resource, level, address);
++	}
++out:
++	rh_lock_release();
++	if (error) {
++		printf("UMI RPMH: level %s = %u refused errno=%d poisoned=%u\n", resource, level, error, rh_poisoned);
++	}
++	return error;
++}
++
++int
++umi_rpmh_mmcx_vote(unsigned level)
++{
++	static bool owned;
++	uint32_t address = 0;
++	int error = 0;
++
++	if (!rh_lock_acquire()) {
++		return EBUSY;
++	}
++	if (rh_poisoned) {
++		error = EIO;
++		goto out;
++	}
++	error = rh_map();
++	if (!error) {
++		error = rh_lookup("mmcx.lvl", &address);
++	}
++	if (!error) {
++		error = rh_send_locked(address, level, false, true);
++	}
++	if (!error) {
++		owned = true;
++	}
++	printf("UMI RPMH: mmcx.lvl level %u error=%d\n", level, error);
++out:
++	rh_lock_release();
++	return error;
++}
++
+ int
+ umi_rpmh_camera_vreg(unsigned rail, bool enable)
+ {
+ 	static const struct { const char *resource; unsigned mv; } rails[] = {
+-		{ "ldof6", 2850 }, { "ldof7", 1800 }, { "ldof1", 1104 },
++		{ "ldof6", 2850 }, { "ldof7", 1800 }, { "ldof1", 1104 }, { "ldoc4", 2800 },
+ 	};
+-	static bool owned[3];
++	static bool owned[4];
+ 	if (rail >= sizeof(rails) / sizeof(rails[0])) return EINVAL;
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++	if (!rh_lock_acquire()) return EBUSY;
+ 	int error = 0;
+ 	uint32_t address = 0;
+ 	if (owned[rail] == enable) goto out;
+ 	if (rh_poisoned) { error = EIO; goto out; }
+ 	error = rh_map();
+ 	if (!error) error = rh_lookup(rails[rail].resource, &address);
+-	if (!error) error = rh_send_state(address, rails[rail].mv, true, enable);
++	if (!error) error = rh_send_locked(address, rails[rail].mv, true, enable);
+ 	if (!error) owned[rail] = enable;
+ 	printf("UMI RPMH: camera %s %u mV enable=%u error=%d\n",
+ 	    rails[rail].resource, rails[rail].mv, enable, error);
+ out:
+ 	if (error) printf("UMI RPMH: camera supply %u enable=%u refused errno=%d poisoned=%u\n",
+ 	    rail, enable, error, rh_poisoned);
+-	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	rh_lock_release();
+ 	return error;
+ }
+ 
+@@ -416,7 +779,7 @@
+ 		printf("UMI RPMH: expected ldoc1 at 1800 mV\n");
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_lock_acquire()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -430,13 +793,13 @@
+ 		error = rh_lookup(res, &address);
+ 	}
+ 	if (!error) {
+-		error = rh_send(address, mv, true);
++		error = rh_send_locked(address, mv, true, true);
+ 	}
+ out:
+ 	if (error) {
+ 		printf("UMI RPMH: enable failed errno=%d\n", error);
+ 	}
+-	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	rh_lock_release();
+ 	return error;
+ }
+ 
+@@ -444,6 +807,48 @@
+  * ACTIVE votes are held until reset; no SLEEP/WAKE votes or shared-rail disable.
+  * Called only by the explicit PCIe diagnostic, with the endpoint held in reset.
+  */
++/*
++ * A rail table from the caller, voted the same way umi_rpmh_wifi_power() votes
++ * umi's: every resource is looked up and validated before the first write, then
++ * one ACTIVE vote per rail. The lmi port supplies its own table (lmi_rails.c),
++ * because this phone's device tree wants different levels than umi's.
++ *
++ * struct umi_rpmh_rail must match what lmi_rails.c declares: a name and a
++ * millivolt level.
++ */
++struct umi_rpmh_rail {
++	const char *resource;
++	unsigned    mv;
++};
++
++int
++umi_rpmh_vote_table(const struct umi_rpmh_rail *rails, unsigned count)
++{
++	if (!rails || count == 0 || count > 16) {
++		return EINVAL;
++	}
++	if (!rh_lock_acquire()) {
++		return EBUSY;
++	}
++	int error = EIO;
++	uint32_t addresses[16];
++	if (rh_poisoned) {
++		goto out;
++	}
++	error = rh_map();
++	/* Validate every resource before starting the first power transaction. */
++	for (unsigned i = 0; !error && i < count; ++i) {
++		error = rh_lookup(rails[i].resource, &addresses[i]);
++	}
++	for (unsigned i = 0; !error && i < count; ++i) {
++		printf("RPMH: %s minimum=%u mV\n", rails[i].resource, rails[i].mv);
++		error = rh_send_locked(addresses[i], rails[i].mv, false, true);
++	}
++out:
++	rh_lock_release();
++	return error;
++}
++
+ int
+ umi_rpmh_wifi_power(void)
+ {
+@@ -456,7 +861,7 @@
+ 		{ "ldoa9", 1200 }, /* PCIe vreg-1p8: DT actually requests 1.2 V */
+ 		{ "ldoa5", 880 },  /* PCIe vreg-0p9 */
+ 	};
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++	if (!rh_lock_acquire()) return EBUSY;
+ 	int error = EIO;
+ 	uint32_t addresses[sizeof(rails) / sizeof(rails[0])];
+ 	if (rh_poisoned) goto out;
+@@ -466,10 +871,10 @@
+ 		error = rh_lookup(rails[i].resource, &addresses[i]);
+ 	for (unsigned i = 0; !error && i < sizeof(rails) / sizeof(rails[0]); ++i) {
+ 		printf("UMI RPMH: Wi-Fi/PCIe %s minimum=%u mV\n", rails[i].resource, rails[i].mv);
+-		error = rh_send(addresses[i], rails[i].mv, false);
++		error = rh_send_locked(addresses[i], rails[i].mv, false, true);
+ 	}
+ out:
+-	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	rh_lock_release();
+ 	return error;
+ }
+ 
+@@ -484,7 +889,7 @@
+ 		{ "smpc8", 1350 }, /* RFA2 */
+ 		{ "ldoa16", 3025 },/* ASD, minimum of stock 3025-3300 mV range */
+ 	};
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++	if (!rh_lock_acquire()) return EBUSY;
+ 	int error = EIO;
+ 	uint32_t addresses[sizeof(rails) / sizeof(rails[0])];
+ 	if (rh_poisoned) goto out;
+@@ -493,9 +898,9 @@
+ 		error = rh_lookup(rails[i].resource, &addresses[i]);
+ 	for (unsigned i = 0; !error && i < sizeof(rails) / sizeof(rails[0]); ++i) {
+ 		printf("UMI RPMH: Bluetooth %s minimum=%u mV\n", rails[i].resource, rails[i].mv);
+-		error = rh_send(addresses[i], rails[i].mv, false);
++		error = rh_send_locked(addresses[i], rails[i].mv, false, true);
+ 	}
+ out:
+-	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	rh_lock_release();
+ 	return error;
+ }
+--- a/bsd/dev/umi_mhi.c
++++ b/bsd/dev/umi_mhi.c
+@@ -9,16 +9,48 @@
+ 
+ #define SEGMENT_SIZE (512u * 1024u)
+ #define IMAGE_LIMIT (16u * 1024u * 1024u)
+-#define DMA_START 0xa0000000ull
+-#define DMA_END   0xb0000000ull
++/*
++ * The window the endpoint may be given addresses in.
++ *
++ * On umi this is the 256 MiB IOVA pool its device tree names, and the SMMU
++ * translates it. On lmi the SMMU is in bypass (SCR0 bit 0 is clear and the
++ * hypervisor will not set it), so these are CPU physical addresses and have to
++ * lie inside the kernel's own memory window -- 0xf4000000 upward on this phone,
++ * as the loader reports. The pool keeps the same size; only where it sits
++ * changes, and lmi_wifi.c says so when it switches to physical addresses.
++ */
++/*
++ * The window the endpoint may be given addresses in, as globals rather than
++ * constants: on umi those addresses are IOVAs its SMMU translates, on lmi they
++ * are CPU physical addresses inside the kernel's own memory window. The platform
++ * sets both before probmg (umi_mhi_dma_window()).
++ */
++uint64_t umi_mhi_dma_start = 0xa0000000ull;
++uint64_t umi_mhi_dma_end   = 0xb0000000ull;
++
++void
++umi_mhi_dma_window(uint64_t start, uint64_t end)
++{
++	umi_mhi_dma_start = start;
++	umi_mhi_dma_end = end;
++}
++
++#define DMA_START umi_mhi_dma_start
++#define DMA_END   umi_mhi_dma_end
+ #define POLLS 20000u
+-#define MHI_CHANNELS 128u
++#define MHI_CHANNELS 128u	/* Left at 128 on purpose. lmi DT says 0x1e, but
++				 * this macro is not referenced anywhere; the context
++				 * table is sized by the literal 128 * 44 in
++				 * umi_mhi_prepare_ready(). An oversized table is safe,
++				 * an undersized one indexes past its end. Aligning to
++				 * 30 needs the set of channels the firmware really
++				 * starts, which is a later step. */
+ #define IPCR_TX_CHANNEL 20u
+ #define IPCR_RX_CHANNEL 21u
+ #define IPCR_EVENT_RING 1u
+ #define IPCR_RING_ELEMENTS 32u
+ #define IPCR_RX_BUFFERS (IPCR_RING_ELEMENTS - 1u)
+-#define IPCR_BUFFER_SIZE 8192u
++#define IPCR_BUFFER_SIZE 32768u	/* lmi DT: mhi,buffer-len = 0x8000 */
+ #define QRTR_HELLO_SIZE 52u
+ #define MHI_COMMAND_POLLS 5000u
+ 
+@@ -149,10 +181,19 @@
+ allocate(struct umi_mhi *host, size_t size, struct umi_mhi_dma *dma)
+ {
+ 	int error = host->io->allocate(host->io->context, size, dma);
+-	if (error) return error;
++	if (error) {
++		printf("MHI: allocate callback failed %d\n", error);
++		return error;
++	}
+ 	if (!dma->bytes || ((uintptr_t)dma->bytes & 7) || dma->size < size || (dma->address & 4095) ||
+ 	    dma->address < DMA_START || dma->address >= DMA_END ||
+-	    dma->size > DMA_END - dma->address) return EINVAL;
++	    dma->size > DMA_END - dma->address) {
++		printf("MHI: allocate rejected: bytes=%p addr=%#llx size=%lu want=%lu window=%#llx..%#llx\n",
++		    dma->bytes, (unsigned long long)dma->address, (unsigned long)dma->size,
++		    (unsigned long)size, (unsigned long long)DMA_START,
++		    (unsigned long long)DMA_END);
++		return EINVAL;
++	}
+ 	return 0;
+ }
+ 
+@@ -306,7 +347,12 @@
+ static int
+ check_download(struct umi_mhi *host, const void *image, size_t size, uint32_t wanted_ee)
+ {
+-	if (!host || !host->io || !image || !size || size > IMAGE_LIMIT) return EINVAL;
++	if (!host || !host->io || !image || !size || size > IMAGE_LIMIT) {
++		printf("MHI: check_download refused: host=%p io=%p image=%p size=%lu limit=%u\n",
++		    host, host ? (void *)host->io : NULL, image, (unsigned long)size,
++		    (unsigned)IMAGE_LIMIT);
++		return EINVAL;
++	}
+ 	if (host->poisoned) return EIO;
+ 	uint32_t ee;
+ 	int error = umi_mhi_execution_environment(host, &ee);
+@@ -318,13 +364,21 @@
+ int
+ umi_mhi_download_sbl(struct umi_mhi *host, const void *image, size_t size)
+ {
++	printf("MHI: sbl: check_download\n");
+ 	int error = check_download(host, image, size, 0); /* PBL */
++	printf("MHI: sbl: check_download -> %d\n", error);
+ 	if (error) return error;
+ 	if (host->sbl.bytes || host->sbl_sent) return EALREADY;
+ 	size_t length = size < SEGMENT_SIZE ? size : SEGMENT_SIZE;
++	printf("MHI: sbl: allocate(%lu)\n", (unsigned long)length);
+ 	error = allocate(host, length, &host->sbl);
++	printf("MHI: sbl: allocate -> %d\n", error);
+ 	if (error) return error;
++	printf("MHI: BHI sbl bytes=%p pa=%#llx size=%lu length=%lu image=%p\n",
++	    host->sbl.bytes, (unsigned long long)host->sbl.address,
++	    (unsigned long)host->sbl.size, (unsigned long)length, image);
+ 	memcpy(host->sbl.bytes, image, length);
++	printf("MHI: BHI memcpy done\n");
+ 	host->io->sync_for_device(host->io->context, &host->sbl);
+ 	uint32_t sequence = host->sequence++;
+ 	write_reg(host, host->bhi + 0x20, 0); /* polling, vector zero */
+@@ -708,14 +762,24 @@
+ 	if (!host->ipcr_started) return EBUSY;
+ 	if (!timeout_ms || timeout_ms > 10000) return EINVAL;
+ 	*received = 0;
++	unsigned first_at = 0;
+ 	for (unsigned i = 0; i < timeout_ms; i++) {
+ 		for (unsigned ring = 0; ring < 3; ring++) {
+ 			int error = service_event_ring(host, ring, UINT64_MAX, NULL, received);
+ 			if (error) { host->poisoned = true; return error; }
+ 		}
++		if (*received && !first_at) {
++			first_at = i + 1;
++		}
++		/* The first answer is all a caller waits for: the loop used to burn the whole
++		 * timeout with the answer already in hand, which cost the radio start 3 s. */
++		if (*received) break;
+ 		host->io->delay_us(host->io->context, 1000);
+ 	}
+-	if (*received) report(host, "IPCR receive events", *received);
++	if (*received) {
++		report(host, "IPCR receive events", *received);
++		report(host, "IPCR first event after ms", first_at);
++	}
+ 	return 0;
+ }
+ 
