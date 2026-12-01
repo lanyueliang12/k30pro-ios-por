@@ -86,7 +86,14 @@
 │   └─ userland/                   # inject.c（亮度字典修复）、fpfix.c（FPFS hook）、ISP/AF 加速补丁、蓝牙启动工具
 ├─ tools/                          # userdata-carve.py、f2fs-resize.c、UEFI GPTW 打包脚本等
 ├─ flasher/                        # Windows 刷机工具源码（app.py、core/、ui/、tests/）
-└─ docs/                           # 无损缩容、UEFI 写盘、baseband_guard 排障与系统构建指南
+├─ docs/                           # 各模块详细原理、实机排障与构建指南
+│   ├─ display-and-power.md        # 显示防撕裂、OLED 息屏、FT3518 触控、EPSS 调频、UFS/HFS+ 持久化与中文界面
+│   ├─ wifi-bt-audio-notes.md      # Wi-Fi (QCA6390)、蓝牙音频与 TFA9874 外放详细说明及固件自提
+│   ├─ battery-and-buttons.md      # PM8150B FG-Gen4 实时电量与 PM8150 按键修复说明
+│   ├─ camera-imx686.md            # IMX686 + AK7377 对焦、快速 ISP/JPEG 与实况开关配置
+│   ├─ fileprovider-and-brightness.md # FileProvider 13 个 'J' ioctl 与亮度防软重启说明
+│   ├─ partition-carve-and-gptw.md # 无损 64 GiB 分区划分与 GPTW 格式说明
+│   └─ uefi-gpt-write-baseband-guard.md # Android baseband_guard 拦截与 UEFI GPT 写回方案
 ```
 
 ### 绝对不随仓库分发的目录/文件（均已加入 `.gitignore`）
@@ -97,7 +104,21 @@
 
 ---
 
-## 四、致谢与上游参考
+## 四、详细文档索引
+
+| 文档 | 内容摘要 |
+|---|---|
+| [显示、触控、调频与持久化](docs/display-and-power.md) | Command-Mode TE 防撕裂、OLED 息屏、FT3518 80 秒断触修复、EPSS 调频、UFS/HFS+ 持久化、截图防复位与中文界面 |
+| [Wi-Fi、蓝牙音频与外放](docs/wifi-bt-audio-notes.md) | `compatible=D22AP`、`m3.bin` 校验、`irq_group` NAPI 改写、`BTAudioHALPlugin` 时序、`TFA9874` `SD0` 修复与固件自提 |
+| [实时电量与实体按键](docs/battery-and-buttons.md) | `PM8150B FG-Gen4` SPMI 寄存器与换算、`PM8150` `0x0c5` 音量上键修复 |
+| [相机移植与 ISP 优化](docs/camera-imx686.md) | `IMX686`、`AK7377` 对焦、`glwait=0` 移除、定点 ISP/AF 加速、`com.apple.camera.plist` 关闭实况/切 JPEG |
+| [文件 App 与亮度滑块修复](docs/fileprovider-and-brightness.md) | FileProvider 13 个 `'J'` ioctl、`fpfix`、`512B` `inject.conf` 限制、亮度字典防 `backboardd` `SIGABRT` |
+| [无损 64 GiB 划区与 GPTW](docs/partition-carve-and-gptw.md) | `F2FS_IOC_RESIZE_FS`、4096B LBA、双 CRC `GPTW` 格式与 `resize.f2fs` 扩容坑 |
+| [baseband_guard 与 UEFI 写盘](docs/uefi-gpt-write-baseband-guard.md) | Android 整盘禁写排查、`EFI_BLOCK_IO_PROTOCOL` 写回与 `old_*` 实测校验 |
+
+---
+
+## 五、致谢与上游参考
 
 本项目基于以下开源项目与社区成果构建，代码均保留原版权与适用许可证（APSL 2.0 / MIT / BSD）：
 - [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) 与 `hackios-xnu-userland`（核心架构、XNU 补丁与构建体系）
