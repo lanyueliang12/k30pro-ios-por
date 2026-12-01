@@ -1,0 +1,11 @@
+--- a/bsd/dev/umi_pcie.c
++++ b/bsd/dev/umi_pcie.c
+@@ -193,7 +193,7 @@
+ 	if (control == UINT32_MAX) { error = EIO; goto fail; }
+ 	wr(p, DBI + 0x78, (control & 0xffff) & ~0x7000u);
+ 	TRY(update(p, PARF + 0x1b0, 0, BIT(8)));
+-	TRY(wait_bits(p, DBI + 0xf28, BIT(10), BIT(10), 100000));
++	TRY(wait_bits(p, DBI + 0xf28, BIT(10), BIT(10), 250000));
+ 	TRY(wait_bits(p, DBI + 0x80, BIT(29), BIT(29), 100000));
+ 	report(p, "link status", rd(p, DBI + 0x80));
+ 	wr(p, DBI + 0x18, 0x00010100); /* Primary 0, secondary/subordinate 1. */

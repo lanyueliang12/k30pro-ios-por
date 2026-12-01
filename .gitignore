@@ -1,0 +1,49 @@
+# Not tracked: iOS system images, vendor firmware, personal backups, logs, and build artifacts
+__pycache__/
+*.py[cod]
+*.orig
+*.rej
+*.bak*
+*.before*
+.DS_Store
+
+# Binaries & disk images (Apple / vendor / builds)
+*.img
+*.apfs
+*.xnup
+*.bin
+*.ipa
+*.deb
+*.zst
+*.tar
+*.tar.*
+*.zip
+*.exe
+*.dll
+*.so
+*.dylib
+*.efi
+*.fd
+*.o
+*.a
+
+# Firmware directories & generated firmware headers
+fw-gpu/
+fw-wifi/
+fw-bluetooth/
+fw-audio/
+fw-haptic/
+fw-touch/
+*focaltech_fw.h
+*bt_firmware.inc
+*btfw.h
+
+# Runtime / user directories
+backups/
+logs/
+dist/
+build/
+images/
+lan_share/
+screenshots/
+out/

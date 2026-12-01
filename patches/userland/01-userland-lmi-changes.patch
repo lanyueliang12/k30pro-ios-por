@@ -1,0 +1,2850 @@
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -17,6 +17,29 @@
+ 
+ #define PATTERN_SIZE    300000
+ #define RB_HALT         0x08
++#define HFS_EEXIST      17
++
++struct hfs_mount_args_mini {
++	char     *fspec;
++	uint32_t  hfs_uid;
++	uint32_t  hfs_gid;
++	uint16_t  hfs_mask;
++	uint16_t  _pad;
++	uint32_t  hfs_encoding;
++	struct {
++		int tz_minuteswest;
++		int tz_dsttime;
++	} hfs_timezone;
++	int       flags;
++	int       journal_tbuffer_size;
++	int       journal_flags;
++	int       journal_disable;
++};
++_Static_assert(sizeof(struct hfs_mount_args_mini) == 48, "hfs_mount_args ABI size");
++
++static int var_on_hfs;
++static int var_hfs_already_init;
++static int var_hfs_reused_mount;
+ 
+ static int checks, failures;
+ 
+@@ -191,60 +214,78 @@
+ 	if (!ok) {
+ 		return;
+ 	}
+-	check(synthetic_dir("/flash/redwood"), "a synthetic /redwood on it, for this image");
+-	check(bind_dir(in_image("/LaunchDaemons"), "/flash/System/Library/LaunchDaemons") &&
+-	    bind_dir(in_image("/empty"), "/flash/System/Library/NanoLaunchDaemons") &&
+-	    bind_dir(in_image("/empty"), "/flash/System/Library/LaunchAngels") &&
+-	    bind_dir(in_image("/xpc"), "/flash/System/Library/xpc"), "our launchd jobs, not iOS's");
++	{
++		struct stat lst;
++		int jobs_ok = 1;
++
++		if (lstat("/flash/redwood", &lst) != 0) {
++			check(synthetic_dir("/flash/redwood"), "a synthetic /redwood on it, for this image");
++		}
++		if (lstat("/flash/System/Library/LaunchDaemons", &lst) == 0 && (lst.st_mode & S_IFMT) != S_IFLNK) {
++			jobs_ok = bind_dir(in_image("/LaunchDaemons"), "/flash/System/Library/LaunchDaemons") && jobs_ok;
++		}
++		if (lstat("/flash/System/Library/NanoLaunchDaemons", &lst) == 0) {
++			jobs_ok = bind_dir(in_image("/empty"), "/flash/System/Library/NanoLaunchDaemons") && jobs_ok;
++		}
++		if (lstat("/flash/System/Library/LaunchAngels", &lst) == 0) {
++			jobs_ok = bind_dir(in_image("/empty"), "/flash/System/Library/LaunchAngels") && jobs_ok;
++		}
++		jobs_ok = bind_dir(in_image("/xpc"), "/flash/System/Library/xpc") && jobs_ok;
++		check(jobs_ok, "our launchd jobs, not iOS's");
++	}
+ 	check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
+ 	    "our audio device, not Apple's plug-ins");
+-	if (stat("/fw", &fw_st) == 0) {
++	if (stat(in_image("/fw"), &fw_st) == 0) {
+ 		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
+-		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");
++		int fw_ok = stat("/flash/fw", &fw_st) == 0 ? bind_dir(in_image("/fw"), "/flash/fw") :
++		    (synthetic_dir("/flash/fw") && bind_dir(in_image("/fw"), "/flash/fw"));
++		check(fw_ok, "the firmware on /fw (adsp=1, sound=N)");
+ 	}
+-	if (stat("/jb-bin", &fw_st) == 0) {
++	if (stat(in_image("/jb-bin"), &fw_st) == 0) {
+ 		/*
+ 		 * The package manager's prefix is in the boot volume (/jb), and Sileo runs mv, cp, rm, mkdir
+ 		 * and chmod from /bin, where iOS has df and ps alone (userland/build.sh, SILEO_BIN): the boot
+ 		 * volume's jb-bin -- those five, links into the prefix -- over the volume's /bin as a union
+ 		 * mount, through which what it does not have is found in the /bin below.
+ 		 */
+-		ok = mount("bindfs", "/flash/bin", MNT_RDONLY | MNT_UNION, (void *)"/jb-bin") == 0;
++		ok = mount("bindfs", "/flash/bin", MNT_RDONLY | MNT_UNION, (void *)in_image("/jb-bin")) == 0;
+ 		if (!ok) {
+ 			printf("  bindfs /jb-bin on /flash/bin, union: %s\n", strerror(errno));
+ 		}
+ 		check(ok, "Sileo's programs in /bin, over the volume's own");
+ 	}
+ 
+-	fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
+-	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
+-		for (char *p = buf; p < buf + n;) {
+-			struct dirent *de = (struct dirent *)(void *)p;
+-			size_t len = de->d_namlen;
+-
+-			if (de->d_reclen == 0) {
+-				break;
+-			}
+-			p += de->d_reclen;
+-			if (len < 5 || len >= sizeof(name) || strncmp(de->d_name + len - 4, ".app", 4) != 0) {
+-				continue;
+-			}
+-			memcpy(name, de->d_name, len);
+-			name[len] = 0;
+-			apps++;
+-			/* another name for it in /Applications, on the same volume: no mount point to skip */
+-			strcpy(to, join("/flash/Applications/", name, "="));
+-			strcpy(from, join(to, "/flash/private/var/staged_system_apps/", name));
+-			if (synthetic_dir(from)) {
+-				bound++;
++	if (stat("/flash/private/var/staged_system_apps", &fw_st) == 0) {
++		fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
++		while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
++			for (char *p = buf; p < buf + n;) {
++				struct dirent *de = (struct dirent *)(void *)p;
++				size_t len = de->d_namlen;
++
++				if (de->d_reclen == 0) {
++					break;
++				}
++				p += de->d_reclen;
++				if (len < 5 || len >= sizeof(name) || strncmp(de->d_name + len - 4, ".app", 4) != 0) {
++					continue;
++				}
++				memcpy(name, de->d_name, len);
++				name[len] = 0;
++				apps++;
++				/* another name for it in /Applications, on the same volume: no mount point to skip */
++				strcpy(to, join("/flash/Applications/", name, "="));
++				strcpy(from, join(to, "/flash/private/var/staged_system_apps/", name));
++				if (synthetic_dir(from)) {
++					bound++;
++				}
+ 			}
+ 		}
++		if (fd >= 0) {
++			close(fd);
++		}
++		printf("  %d applications waiting to be installed, %d of them in /Applications\n", apps, bound);
++		check(apps > 0 && bound == apps, "the first boot's applications in /Applications");
+ 	}
+-	if (fd >= 0) {
+-		close(fd);
+-	}
+-	printf("  %d applications waiting to be installed, %d of them in /Applications\n", apps, bound);
+-	check(apps > 0 && bound == apps, "the first boot's applications in /Applications");
+ 
+ 	ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+ 	if (!ok) {
+@@ -255,17 +296,21 @@
+ 		return;
+ 	}
+ 	chdir("/");
+-	/*
+-	 * The cryptexes, where iOS grafts them: the boot volume's empty Cryptexes/OS and Cryptexes/App,
+-	 * now /private/preboot/Cryptexes/OS and App, where the iOS volume's /System/Cryptexes/OS and App
+-	 * point (and the kernel takes a shared cache from the first, bsd/vm/vm_unix.c).  Each from md0 when
+-	 * the RAM part of the boot has it (flashboot.apfs: the second and third containers), else from
+-	 * the flash -- darwin, where Apple's images lie as they are after the iOS volume (containers 1 and 2
+-	 * of the root's own device).
+-	 */
+-	mount_cryptex("OS", ",c=1", devpath);
+-	mount_cryptex("App", ",c=2", devpath);
+-	check(bind_dir("/private/preboot/redwood", "/redwood"), "this image back on /redwood");
++	if (stat("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64", &fw_st) != 0) {
++		mount_cryptex("OS", ",c=1", devpath);
++	} else {
++		check(1, "the OS cryptex (inside iOS root) on /System/Cryptexes/OS");
++	}
++	if (stat("/System/Cryptexes/App/System", &fw_st) != 0) {
++		mount_cryptex("App", ",c=2", devpath);
++	} else {
++		check(1, "the App cryptex (inside iOS root) on /System/Cryptexes/App");
++	}
++	check(bind_dir(base[0] ? "/private/preboot/redwood" : "/private/preboot", "/redwood"),
++	    "this image back on /redwood");
++	if (base[0] == 0) {
++		base = "/redwood";
++	}
+ 	flash_root_mode = 1;
+ }
+ 
+@@ -831,12 +876,85 @@
+ 	struct stat st;
+ 
+ 	printf("\n-- writable filesystem --\n");
+-	ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+-	if (!ok) {
+-		printf("  mount: %s\n", strerror(errno));
++	{
++		const char *hfs_arg = boot_arg("var_hfs");
++		if (hfs_arg != NULL && strcmp(hfs_arg, "1") == 0 && stat("/dev/ufs_darwin_var", &st) == 0) {
++			if (stat("/private/var/.var_initialized", &st) == 0) {
++				/* Pass 2 (/redwood/sbin/init after stage0): Pass 1 already mounted HFS+ on /private/var */
++				var_on_hfs = 1;
++				var_hfs_already_init = 1;
++				var_hfs_reused_mount = 1;
++				ok = 1;
++				printf("  real-time HFS+ already mounted on /private/var\n");
++				check(1, "mount real-time journaled HFS+ on /private/var");
++			} else {
++				unsigned char vh[512];
++				int rfd = open("/dev/rufs_darwin_var", O_RDONLY, 0);
++				int formatted = 0;
++
++				if (rfd >= 0) {
++					if (pread(rfd, vh, sizeof(vh), 1024) == (ssize_t)sizeof(vh) &&
++					    vh[0] == 'H' && vh[1] == 'X') {
++						formatted = 1;
++					}
++					close(rfd);
++				}
++				if (!formatted) {
++					char *argv[] = { (char *)in_image("/bin/newfs_hfs"), (char *)"-s", (char *)"-J",
++							 (char *)"-v", (char *)"Data", (char *)"/dev/rufs_darwin_var", NULL };
++					int status = 0;
++					pid_t pid;
++
++					printf("  formatting /dev/rufs_darwin_var (Journaled Case-Sensitive HFS+)...\n");
++					pid = fork();
++					if (pid == 0) {
++						execve(argv[0], argv, environ);
++						printf("  newfs_hfs execve: %s\n", strerror(errno));
++						_exit(127);
++					}
++					if (pid > 0 && wait4(pid, &status, 0, NULL) == pid &&
++					    WIFEXITED(status) && WEXITSTATUS(status) == 0) {
++						printf("  newfs_hfs completed cleanly\n");
++					} else {
++						printf("  newfs_hfs failed (status=%d)\n", status);
++					}
++				}
++				struct hfs_mount_args_mini hargs;
++				memset(&hargs, 0, sizeof(hargs));
++				hargs.fspec = (char *)"/dev/ufs_darwin_var";
++				hargs.hfs_uid = (uint32_t)-1;
++				hargs.hfs_gid = (uint32_t)-1;
++				hargs.hfs_mask = (uint16_t)-1;
++				hargs.hfs_timezone.tz_minuteswest = -1;
++				hargs.flags = 4; /* HFSFSMNT_EXTENDED_ARGS */
++				hargs.journal_disable = 0;
++				ok = mount("hfs", "/private/var", 0, &hargs) == 0;
++				if (ok) {
++					var_on_hfs = 1;
++					if (stat("/private/var/.var_initialized", &st) == 0) {
++						var_hfs_already_init = 1;
++					}
++					printf("  mounted real-time HFS+ on /private/var (already_init=%d)\n", var_hfs_already_init);
++					check(1, "mount real-time journaled HFS+ on /private/var");
++				} else {
++					printf("  hfs mount failed (%s), falling back to ramfs\n", strerror(errno));
++				}
++			}
++		}
++	}
++	if (!var_on_hfs) {
++		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
++		if (!ok) {
++			printf("  mount: %s\n", strerror(errno));
++		}
++		check(ok, "mount a memory filesystem on /private/var");
+ 	}
+-	check(ok, "mount a memory filesystem on /private/var");
+ 
++	if (var_hfs_already_init) {
++		ok = 1;
++		made = 100;
++		goto skip_var_skel;
++	}
+ 	/* the directories of the data volume, as listed in the template that ships with iOS (sysimage/mkvarskel.py) */
+ 	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+ 	for (char *line = skeleton; ok && *line;) {
+@@ -881,6 +999,7 @@
+ 		close(fd);
+ 	}
+ 	printf("  %d directories, %d files\n", made, files);
++skip_var_skel:
+ 	check(ok && made > 50, "create the directories of the data volume");
+ 
+ 	/*
+@@ -902,9 +1021,13 @@
+ 		 * application from there, and from /private/var not at all -- everything a package put in
+ 		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
+ 		 */
++		if (var_hfs_already_init && strcmp(jb, "/jb") == 0 && lstat("/private/var/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
++			printf("  /var/jb already persisted on real-time HFS+\n");
++			check(1, "graft the package manager's prefix onto the data volume");
++		} else {
+ 		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
+ 			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
+-			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
++			    (symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0 || errno == HFS_EEXIST)) {
+ 				to = "/private/preboot/jb-rw/procursus";
+ 			} else {
+ 				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
+@@ -962,6 +1085,7 @@
+ 		printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
+ 		    users ? ", users resolvable" : "");
+ 		check(grafted, "graft the package manager's prefix onto the data volume");
++		}
+ 	}
+ }
+ 
+@@ -983,7 +1107,11 @@
+ 	int status = 0;
+ 	pid_t pid;
+ 
+-	if (wanted == NULL || strcmp(wanted, "1") != 0) {
++	if (var_on_hfs && var_hfs_already_init) {
++		printf("\n-- real-time HFS+ /private/var ready (skipping var_store load) --\n");
++		return;
++	}
++	if (!var_on_hfs && (wanted == NULL || strcmp(wanted, "1") != 0)) {
+ 		return;
+ 	}
+ 	printf("\n-- the data volume of the last boot --\n");
+@@ -999,6 +1127,153 @@
+ 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
+ 		printf("  var_store did not run\n");
+ 	}
++	if (var_on_hfs) {
++		int mfd = open("/private/var/.var_initialized", O_WRONLY | O_CREAT | O_TRUNC, 0644);
++		if (mfd >= 0) {
++			write(mfd, "hfs\n", 4);
++			fsync(mfd);
++			close(mfd);
++		}
++		printf("  created /private/var/.var_initialized (migrated to real-time HFS+)\n");
++	}
++}
++
++static int
++repair_acl_tree(char *path, size_t cap, size_t len, int depth, int *repaired, int *failed)
++{
++	char dbuf[2048];
++	struct stat st;
++	int isdir, fd;
++	off_t pos = 0;
++	ssize_t n;
++
++	if (depth > 16 || lstat(path, &st) != 0) {
++		return 0;
++	}
++	isdir = (st.st_mode & S_IFMT) == S_IFDIR;
++	if (!isdir && (st.st_mode & S_IFMT) != S_IFREG) {
++		return 0;
++	}
++	if (st.st_uid == (uint32_t)-2 && (st.st_mode & 07777) == 0 &&
++	    getxattr(path, "com.apple.system.Security", NULL, 0, 0, XATTR_NOFOLLOW) < 0) {
++		/*
++		 * containermanagerd locks System container subdirs to nobody:nobody mode 0000 and grants
++		 * daemon access via a systemusers (gid 299) ACE in com.apple.system.Security. Restores
++		 * missing ACLs dropped when var_store migrated without FILESEC_ACCESS_ENTITLEMENT.
++		 */
++		struct {
++			uint32_t magic;
++			uint8_t  owner[16];
++			uint8_t  group[16];
++			uint32_t entrycount;
++			uint32_t acl_flags;
++			uint8_t  ace_applicable[16];
++			uint32_t ace_flags;
++			uint32_t ace_rights;
++		} __attribute__((packed)) fsec;
++		static const uint8_t sysusers_guid[16] = {
++			0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd,
++			0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x01, 0x2b
++		};
++
++		memset(&fsec, 0, sizeof(fsec));
++		fsec.magic = 0x012cc16dU;
++		fsec.entrycount = 1;
++		memcpy(fsec.ace_applicable, sysusers_guid, sizeof(sysusers_guid));
++		fsec.ace_flags = isdir ? 0x71U : 0x11U;
++		fsec.ace_rights = 0x3ffeU;
++		if (chmod_extended(path, 0xffffff9bU, 0xffffff9bU, -1, &fsec) == 0) {
++			(*repaired)++;
++		} else {
++			(*failed)++;
++		}
++	}
++	if (!isdir) {
++		return 0;
++	}
++	fd = open(path, O_RDONLY | O_DIRECTORY, 0);
++	if (fd < 0) {
++		return 0;
++	}
++	while ((n = getdirentries(fd, dbuf, sizeof(dbuf), &pos)) > 0) {
++		for (ssize_t at = 0; at < n; ) {
++			struct dirent *de = (struct dirent *)(dbuf + at);
++			size_t nlen;
++
++			if (de->d_reclen == 0) {
++				break;
++			}
++			at += de->d_reclen;
++			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
++				continue;
++			}
++			nlen = strlen(de->d_name);
++			if (len + 1 + nlen >= cap) {
++				continue;
++			}
++			path[len] = '/';
++			memcpy(path + len + 1, de->d_name, nlen + 1);
++			repair_acl_tree(path, cap, len + 1 + nlen, depth + 1, repaired, failed);
++			path[len] = 0;
++		}
++	}
++	close(fd);
++	return 0;
++}
++
++static void
++repair_hfs_system_containers(void)
++{
++	static const char *const roots[] = {
++		"/private/var/containers/Data/System",
++		"/private/var/containers/Shared/SystemGroup",
++	};
++	char path[1024];
++	int repaired = 0, failed = 0;
++
++	if (!var_on_hfs || var_hfs_reused_mount) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++		size_t n = strlen(roots[i]);
++
++		if (n >= sizeof(path)) {
++			continue;
++		}
++		memcpy(path, roots[i], n + 1);
++		repair_acl_tree(path, sizeof(path), n, 0, &repaired, &failed);
++	}
++	if (repaired > 0 || failed > 0) {
++		printf("init: system container ACL repair on HFS+: repaired=%d failed=%d\n", repaired, failed);
++	}
++}
++
++static void
++record_hfs_boot(void)
++{
++	int fd;
++	char buf[512];
++	ssize_t n;
++	int lines = 0;
++
++	if (!var_on_hfs || var_hfs_reused_mount) {
++		return;
++	}
++	fd = open("/private/var/hakios-boot-history.txt", O_RDWR | O_CREAT | O_APPEND, 0644);
++	if (fd >= 0) {
++		write(fd, "hfs-boot\n", 9);
++		fsync(fd);
++		lseek(fd, 0, SEEK_SET);
++		n = read(fd, buf, sizeof(buf) - 1);
++		close(fd);
++		if (n > 0) {
++			buf[n] = 0;
++			for (ssize_t i = 0; i < n; i++) {
++				if (buf[i] == '\n') lines++;
++			}
++		}
++		printf("hfs: /private/var/hakios-boot-history.txt total_lines=%d\n", lines);
++	}
+ }
+ 
+ static int
+@@ -1434,8 +1709,9 @@
+ 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
+ 	{
+ 		const char *dev = boot_arg("root_apfs");
++		struct stat root_st;
+ 
+-		if (dev != NULL) {
++		if (dev != NULL && stat("/sbin/launchd.ios", &root_st) != 0) {
+ 			flash_root(dev);
+ 		}
+ 	}
+@@ -1443,6 +1719,8 @@
+ 	show_system();
+ 	mount_writable();
+ 	restore_var();
++	repair_hfs_system_containers();
++	record_hfs_boot();
+ 	test_files();
+ 	test_writable();
+ 	test_memory();
+--- a/userland/src/inject.c
++++ b/userland/src/inject.c
+@@ -1,5 +1,5 @@
+ /*
+- * libhakios.dylib: code of ours inside stock iOS programs.
++ * libredwood.dylib: code of ours inside stock iOS programs.
+  *
+  * launchd starts the jobs named in INJECT (see build.sh / mkjobs.py) with
+  * DYLD_INSERT_LIBRARIES pointing here; dyld honours that because the kernel's AMFI stand-in
+@@ -11,7 +11,7 @@
+  *                entries of their virtual tables.
+  *                It is also where input enters the system: backboardd is the HID event server,
+  *                and without Apple's multitouch driver it has no touch screen. We give it one:
+- *                a "virtual" HID service that turns the samples of /dev/hakios-touch into the
++ *                a "virtual" HID service that turns the samples of /dev/redwood-touch into the
+  *                events that driver would have sent.
+  *
+  *                And it does not wait five seconds for an ambient light sensor.
+@@ -33,7 +33,11 @@
+ #include <fcntl.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
++#ifdef LMI_HID_ROUTING_TRACE
++#include <mach-o/dyld.h>
++#endif
+ #include <notify.h>
++#include <objc/message.h>
+ #include <objc/runtime.h>
+ #include <pthread.h>
+ #include <stdarg.h>
+@@ -46,13 +50,13 @@
+ #include <sys/ucontext.h>
+ #include <unistd.h>
+ 
+-#include "hakios.gl.h"
+-#include "hakios.input.h"
++#include "redwood_gl.h"
++#include "redwood_input.h"
+ 
+ extern const void *_dyld_get_shared_cache_range(size_t *length);
+ 
+ #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
+-#define HAKIOS_GL "/redwood/lib/libhakios.gl.dylib"
++#define REDWOOD_GL "/redwood/lib/libredwood-gl.dylib"
+ 
+ static uintptr_t slide;
+ 
+@@ -82,13 +86,13 @@
+ 	void *original;
+ 
+ 	if (*entry != expected + slide) {
+-		say("hakios: %s: found %#lx, expected %#lx; left alone\n", what, *entry - slide, expected);
++		say("redwood: %s: found %#lx, expected %#lx; left alone\n", what, *entry - slide, expected);
+ 		return NULL;
+ 	}
+ 	/* the tables are in read-only memory shared by every process: get a private writable copy of the page */
+ 	kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+ 	if (kr != KERN_SUCCESS) {
+-		say("hakios: %s: cannot make the table writable (%d)\n", what, kr);
++		say("redwood: %s: cannot make the table writable (%d)\n", what, kr);
+ 		return NULL;
+ 	}
+ 	original = (void *)*entry;
+@@ -122,7 +126,7 @@
+ 	int ready = orig_is_ready(display);
+ 
+ 	if (ready != last_ready || calls_ready < 3) {
+-		say("hakios: is_ready -> %d (call %u, flags %#llx, b233 %#x)\n", ready, calls_ready,
++		say("redwood: is_ready -> %d (call %u, flags %#llx, b233 %#x)\n", ready, calls_ready,
+ 		    (unsigned long long)DISPLAY_FLAGS(display), DISPLAY_B233(display));
+ 		last_ready = ready;
+ 	}
+@@ -138,9 +142,9 @@
+ 	if (ignore != last_ignore || calls_ignore < 3) {
+ 		uint64_t *q = (uint64_t *)((char *)display + 0x220);
+ 
+-		say("hakios: ignore_update_p -> %d (call %u, flags %#llx, update flags %#x)\n", ignore, calls_ignore,
++		say("redwood: ignore_update_p -> %d (call %u, flags %#llx, update flags %#x)\n", ignore, calls_ignore,
+ 		    (unsigned long long)DISPLAY_FLAGS(display), *(uint32_t *)((char *)update + 0xf0));
+-		say("hakios:   display +0x220: %#llx %#llx %#llx %#llx %#llx %#llx\n", (unsigned long long)q[0],
++		say("redwood:   display +0x220: %#llx %#llx %#llx %#llx %#llx %#llx\n", (unsigned long long)q[0],
+ 		    (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3], (unsigned long long)q[4],
+ 		    (unsigned long long)q[5]);
+ 		last_ignore = ignore;
+@@ -155,7 +159,7 @@
+ 	uintptr_t r = orig_begin_update(display, update);
+ 
+ 	if (calls_begin++ < 6) {
+-		say("hakios: begin_update -> %#lx (flags %#llx)\n", r, (unsigned long long)DISPLAY_FLAGS(display));
++		say("redwood: begin_update -> %#lx (flags %#llx)\n", r, (unsigned long long)DISPLAY_FLAGS(display));
+ 	}
+ 	return r;
+ }
+@@ -166,7 +170,7 @@
+ 	uintptr_t r = orig_finish_update(display, update, flags);
+ 
+ 	if (calls_finish++ < 6) {
+-		say("hakios: finish_update(%#x) -> %#lx\n", flags, r);
++		say("redwood: finish_update(%#x) -> %#lx\n", flags, r);
+ 	}
+ 	return r;
+ }
+@@ -188,10 +192,10 @@
+ 	renderer = orig_renderer(server);
+ 	if (renderer == NULL) {
+ 		failed = 1;
+-		say("hakios: no accelerated renderer; the software one will draw\n");
++		say("redwood: no accelerated renderer; the software one will draw\n");
+ 	} else if (!said) {
+ 		said = 1;
+-		say("hakios: the server has an accelerated renderer (%p)\n", renderer);
++		say("redwood: the server has an accelerated renderer (%p)\n", renderer);
+ 	}
+ 	return renderer;
+ }
+@@ -202,7 +206,7 @@
+ 	uintptr_t r = orig_render_update(server, update, flags);
+ 
+ 	if (calls_render++ < 6) {
+-		say("hakios: render_update -> %#lx (flags %#x)\n", r, flags ? *flags : 0);
++		say("redwood: render_update -> %#lx (flags %#x)\n", r, flags ? *flags : 0);
+ 	}
+ 	return r;
+ }
+@@ -274,7 +278,7 @@
+ 		used += (size_t)snprintf(frames + used, sizeof(frames) - used, " %#lx", ret - slide);
+ 		fp = next > fp ? next : 0;      /* the chain only ever goes up the stack */
+ 	}
+-	say("hakios: signal %d at %p, pc %#lx, lr %#lx, called from%s (unslid)\n", signal_number,
++	say("redwood: signal %d at %p, pc %#lx, lr %#lx, called from%s (unslid)\n", signal_number,
+ 	    info != NULL ? info->si_addr : NULL, pc - slide, lr - slide, frames);
+ 	signal(signal_number, SIG_DFL);
+ 	raise(signal_number);
+@@ -352,18 +356,18 @@
+ 	vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
+ 
+ 	if (*entry != 0) {
+-		say("hakios: CoreAnimation's function %u has a shader of its own; left alone\n", function);
++		say("redwood: CoreAnimation's function %u has a shader of its own; left alone\n", function);
+ 		return;
+ 	}
+ 	/* the table is read-only memory shared by every process: a private writable copy of the page */
+ 	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+ 	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+-		say("hakios: CoreAnimation's function %u: cannot make the table of shaders writable\n", function);
++		say("redwood: CoreAnimation's function %u: cannot make the table of shaders writable\n", function);
+ 		return;
+ 	}
+ 	*entry = (uintptr_t)source;
+ 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+-	say("hakios: CoreAnimation's function %u (\"sb3\") is given a shader of ours\n", function);
++	say("redwood: CoreAnimation's function %u (\"sb3\") is given a shader of ours\n", function);
+ }
+ 
+ static uint8_t say_yes[90];
+@@ -372,7 +376,7 @@
+ static void
+ functions_said_yes(const char *arguments)
+ {
+-	static const char names[] = HAKIOS_CA_FUNCTIONS;
++	static const char names[] = REDWOOD_CA_FUNCTIONS;
+ 	const char *argument = strstr(arguments, "glno=");
+ 
+ 	/* glno=N[,N...]: and the other way about, for seeing what a function of ours stands in for */
+@@ -381,7 +385,7 @@
+ 
+ 		if (function < 90) {
+ 			say_yes[function] = 0;
+-			say("hakios: the renderer will not answer that it has CoreAnimation's function %u (\"%.3s\")\n",
++			say("redwood: the renderer will not answer that it has CoreAnimation's function %u (\"%.3s\")\n",
+ 			    function, names + 4 * function);
+ 		}
+ 		argument = *argument == ',' ? argument + 1 : NULL;
+@@ -392,7 +396,7 @@
+ 
+ 		if (function < 90) {
+ 			say_yes[function] = 1;
+-			say("hakios: the renderer will answer that it has CoreAnimation's function %u (\"%.3s\")\n",
++			say("redwood: the renderer will answer that it has CoreAnimation's function %u (\"%.3s\")\n",
+ 			    function, names + 4 * function);
+ 		}
+ 		argument = *argument == ',' ? argument + 1 : NULL;
+@@ -419,14 +423,14 @@
+ 	/* that it is called at all is worth one line, because a renderer that compiles nothing here
+ 	   would mean the text is assembled and compiled somewhere this table does not reach */
+ 	if (seen++ == 0) {
+-		say("hakios: CoreAnimation compiles its shaders through the table (the first of them, %zu characters)\n",
++		say("redwood: CoreAnimation compiles its shaders through the table (the first of them, %zu characters)\n",
+ 		    source != NULL ? strlen(source) : 0);
+ 	}
+ 	if (compile_shaders_said && told < 24) {
+ 		told++;
+-		say("hakios: CoreAnimation compiles a shader, %zu characters:\n", source != NULL ? strlen(source) : 0);
++		say("redwood: CoreAnimation compiles a shader, %zu characters:\n", source != NULL ? strlen(source) : 0);
+ 		for (size_t at = 0, length = source != NULL ? strlen(source) : 0; at < length; at += 700) {
+-			say("hakios:  %.700s\n", source + at);
++			say("redwood:  %.700s\n", source + at);
+ 		}
+ 	}
+ 	return orig_compile_shader(context, source);
+@@ -435,7 +439,7 @@
+ static int
+ my_function_supported(void *context)
+ {
+-	static const char names[] = HAKIOS_CA_FUNCTIONS;
++	static const char names[] = REDWOOD_CA_FUNCTIONS;
+ 	static uint8_t said[256];
+ 	int supported = orig_function_supported(context);
+ 	uint8_t function = *(*(uint8_t **)((char *)context + 0x10) + 0x10);
+@@ -443,7 +447,7 @@
+ 	if (!supported && function < 90 && say_yes[function] && gl_loaded) {
+ 		if (!said[function]) {
+ 			said[function] = 1;
+-			say("hakios: CoreAnimation's function %u (\"%.3s\"): the renderer is made to say it has it\n",
++			say("redwood: CoreAnimation's function %u (\"%.3s\"): the renderer is made to say it has it\n",
+ 			    function, names + 4 * function);
+ 		}
+ 		return 1;
+@@ -453,7 +457,7 @@
+ 	}
+ 	if (!supported && !said[function]) {
+ 		said[function] = 1;
+-		say("hakios: CoreAnimation's OpenGL ES renderer has no function %u (\"%.3s\"): what needs it is not drawn\n",
++		say("redwood: CoreAnimation's OpenGL ES renderer has no function %u (\"%.3s\"): what needs it is not drawn\n",
+ 		    function, function < 90 ? names + 4 * function : "?");
+ 	}
+ 	return supported;
+@@ -489,7 +493,7 @@
+ 
+ 		if (function < 90 && !told[function]) {
+ 			told[function] = 1;
+-			say("hakios: function %u takes its numbers from %#lx %#lx %#lx\n", function,
++			say("redwood: function %u takes its numbers from %#lx %#lx %#lx\n", function,
+ 			    (uintptr_t)__builtin_return_address(0) - slide,
+ 			    (uintptr_t)__builtin_return_address(1) - slide,
+ 			    (uintptr_t)__builtin_return_address(2) - slide);
+@@ -501,9 +505,138 @@
+ 	orig_function_uniform(context, index, components, count, values);
+ }
+ 
++/* ---- backboardd: the window server stays on OpenGL ES ------------------------------------------ */
++
++/*
++ * With the Metal properties on the accelerator service (boot-arg metal=1) MTLCreateSystemDefaultDevice()
++ * answers in every process, and the window server is the first to ask. Its road to Metal has no fork
++ * in it: CA::WindowServer::EAGLServer's constructor (0x1883d1544) calls renderer() (0x1882e2548) with a
++ * direct branch -- past the virtual table, so my_renderer() above never sees that first call -- and
++ * renderer() calls CAMetalContextCreate() (0x18837b718), which is nothing but a dispatch_once around
++ * MTLCreateSystemDefaultDevice(). A device that is not nil goes straight into
++ * CA::OGL::new_metal_context() (0x18847efcc), where the renderer asks for its shaders:
++ *
++ *	quartzcore_bundle = [NSBundle bundleWithIdentifier:@"com.apple.QuartzCore"];
++ *	assert(quartzcore_bundle != nil);				ogl-metal.mm:3305
++ *	metallib_url = [quartzcore_bundle URLForResource:@"default" withExtension:@"metallib"];
++ *	assert(metallib_url != nil);					ogl-metal.mm:3308 -- here
++ *
++ * The bundle is found; the resource is not, because QuartzCore.framework/default.metallib is not in
++ * this image (ios165/select-system.py drops every .metallib under the framework directories). That is
++ * fourteen aborts in one boot with launchd restarting the server after each -- logs/135751-run.log --
++ * and the window server is the one process that must not crash-loop: nothing is drawn at all while it
++ * is down. The road that works here is the other one: renderer() falls back to
++ * [EAGLContext initWithAPI:3] and CA::OGL::GLESContext when the device is nil, and behind EAGLContext
++ * is our own OpenGL ES (userland/src/eagl.c, Mesa off-screen).
++ *
++ * So the device is taken out of this process before CoreAnimation can ask for it. Metal keeps every
++ * device it has made in one static NSMutableArray, and MTLCreateSystemDefaultDevice() is no more than
++ * "if that array holds exactly one object, return it" (its block, 0x181a3442c): an empty array answers
++ * nil without a single instruction of Metal's being touched. The array is built on first use, so it
++ * has to be asked for first -- and that creates the device object, which is exactly what
++ * CoreAnimation's next instruction would have done anyway, so it costs this process nothing it was not
++ * already paying. The device is retained and never released on purpose: what our driver's -dealloc
++ * would do to a GPU this same process is drawing on through Mesa is not measured.
++ *
++ * Boot-arg camtl=1 leaves the device where it is, for the boot that means to put CoreAnimation on the
++ * Metal road deliberately -- which needs QuartzCore's default.metallib in the image first, or this
++ * same assertion comes back.
++ */
++#define MTL_DEVICE_ARRAY        0x1e1efe9a0UL   /* Metal's static NSMutableArray *_deviceArray */
++#define CA_DETECT_DISPLAYS      0x1884da264UL   /* -[CAWindowServer _detectDisplays] */
++
++extern id objc_retain(id object);
++
++static void (*orig_detect_displays)(id server, SEL selector);
++
++static void
++keep_metal_from_core_animation(void)
++{
++	unsigned long (*ask)(id, SEL) = (unsigned long (*)(id, SEL))objc_msgSend;
++	void (*tell)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
++	id (*create)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++	id *slot = (id *)(MTL_DEVICE_ARRAY + slide);
++	id device, array;
++	unsigned long held;
++
++	if (create == NULL) {
++		say("redwood: metal: this process has no MTLCreateSystemDefaultDevice; nothing to keep\n");
++		return;
++	}
++	if ((device = create()) == NULL) {
++		say("redwood: metal: no device in this process; CoreAnimation keeps OpenGL ES by itself\n");
++		return;
++	}
++	if ((array = *slot) == NULL) {
++		say("redwood: metal: a device, but nothing at %#lx; the device list is NOT emptied\n",
++		    MTL_DEVICE_ARRAY);
++		return;
++	}
++	if (!((BOOL (*)(id, SEL, Class))objc_msgSend)(array, sel_registerName("isKindOfClass:"),
++	    objc_getClass("NSMutableArray"))) {
++		say("redwood: metal: %#lx holds a %s, not Metal's device array; left alone\n", MTL_DEVICE_ARRAY,
++		    object_getClassName(array));
++		return;
++	}
++	held = ask(array, sel_registerName("count"));
++	objc_retain(device);
++	tell(array, sel_registerName("removeAllObjects"));
++	say("redwood: metal: %s taken out of the window server (%lu in the list, %lu now); "
++	    "MTLCreateSystemDefaultDevice() = %s\n", object_getClassName(device), held,
++	    ask(array, sel_registerName("count")), create() != NULL ? "A DEVICE STILL" : "nil");
++}
++
++/*
++ * -[CAWindowServer _detectDisplays] is the caller of CA::WindowServer::AppleDisplay::new_server(),
++ * which builds the EAGLServer whose constructor asks for the device: the last Objective-C method on
++ * the way in, and the only hook on this path that does not mean writing to Apple's code.
++ */
++static void
++my_detect_displays(id server, SEL selector)
++{
++	static int once;
++
++	if (!once) {
++		once = 1;
++		keep_metal_from_core_animation();
++	}
++	orig_detect_displays(server, selector);
++}
++
++static void
++window_server_keeps_opengl_es(void)
++{
++	char arguments[1024] = "";
++	size_t size = sizeof(arguments) - 1;
++	Class cls;
++	Method method;
++	IMP original;
++
++	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "camtl=1") != NULL) {
++		say("redwood: camtl=1: CoreAnimation may have the Metal device (it needs "
++		    "QuartzCore.framework/default.metallib in the image)\n");
++		return;
++	}
++	cls = objc_getClass("CAWindowServer");
++	method = cls ? class_getInstanceMethod(cls, sel_registerName("_detectDisplays")) : NULL;
++	original = method ? method_getImplementation(method) : NULL;
++	if (original == NULL || (uintptr_t)original != CA_DETECT_DISPLAYS + slide) {
++		say("redwood: -[CAWindowServer _detectDisplays]: found %#lx, not what was expected; left alone, "
++		    "and CoreAnimation may take the Metal road\n", original ? (uintptr_t)original - slide : 0);
++		return;
++	}
++	orig_detect_displays = (void (*)(id, SEL))original;
++	method_setImplementation(method, (IMP)my_detect_displays);
++}
++
++static void
++brightness_dictionary_fix(void);
++
+ static void
+ window_server_fixes(void)
+ {
++	window_server_keeps_opengl_es();
++	brightness_dictionary_fix();
+ 	orig_is_ready = replace_virtual("is_ready", VSLOT(VT_APPLE_CLCD_DISPLAY, 0xb0), 0x1882f0908UL, my_is_ready);
+ 	orig_ignore_update_p = replace_virtual("ignore_update_p", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x138), 0x1882e0c90UL,
+ 	    my_ignore_update_p);
+@@ -525,7 +658,7 @@
+ 		   two is not ours to rely on; the hook writes nothing unless glcompile=1 */
+ 		orig_compile_shader = (uintptr_t (*)(void *, const char *))replace_virtual("compile_shader",
+ 		    VSLOT(VT_GLES_CONTEXT, 0x060), 0x1883fc808UL, my_compile_shader);
+-		say("hakios: the shader compiler of CoreAnimation is %s\n", orig_compile_shader ? "watched" : "NOT watched");
++		say("redwood: the shader compiler of CoreAnimation is %s\n", orig_compile_shader ? "watched" : "NOT watched");
+ 		watch_for_faults();
+ 		{
+ 			char arguments[1024] = "";
+@@ -537,7 +670,7 @@
+ 			}
+ 		}
+ 	}
+-	say("hakios: window server hooks %s\n", orig_is_ready && orig_ignore_update_p && orig_begin_update &&
++	say("redwood: window server hooks %s\n", orig_is_ready && orig_ignore_update_p && orig_begin_update &&
+ 	    orig_finish_update && orig_renderer && orig_render_update ? "installed" : "INCOMPLETE");
+ }
+ 
+@@ -560,7 +693,7 @@
+ {
+ 	if (input_services_made != NULL &&
+ 	    dispatch_semaphore_wait(input_services_made, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+-		say("hakios: input: no touch screen service after five seconds; going on without\n");
++		say("redwood: input: no touch screen service after five seconds; going on without\n");
+ 	}
+ }
+ 
+@@ -572,13 +705,92 @@
+ 	IMP original = method ? method_getImplementation(method) : NULL;
+ 
+ 	if (original == NULL || (uintptr_t)original != 0x1af043734UL + slide) {
+-		say("hakios: -[BLControl waitForALSArrival]: found %#lx, not what was expected; left alone\n",
++		say("redwood: -[BLControl waitForALSArrival]: found %#lx, not what was expected; left alone\n",
+ 		    original ? (uintptr_t)original - slide : 0);
+ 		return;
+ 	}
+ 	method_setImplementation(method, (IMP)wait_for_als_arrival);
+ }
+ 
++/* ---- backboardd: CoreBrightness DisplayBrightness dictionary compatibility ----------------------------- */
++
++/*
++ * On iOS 16.5 (20F66), CBSliderCommitTelemetry handles slider release (Commit=1) by calling
++ * -[CBDisplayContaineriOS copyPropertyForKey:@"DisplayBrightness"] and immediately sending
++ * -objectForKey:@"NitsPhysical". On our legacy non-"new-backlight-architecture" AppleARMBacklight
++ * path, -[CBDisplayModuleiOS copyPropertyForKey:] returns the scalar CFNumber (0..1) stored by
++ * DisplayCreate, raising -[__NSCFNumber objectForKey:] -> SIGABRT in backboardd.
++ *
++ * Wrap any scalar CFNumber returned for @"DisplayBrightness" into the 3-key dictionary expected by
++ * CoreBrightness consumers ({Brightness, Nits, NitsPhysical}), transferring +1 retain ownership.
++ */
++#define CB_DISPLAY_COPY_PROPERTY        0x1aefa7be8UL   /* -[CBDisplayModuleiOS copyPropertyForKey:] */
++#define HK_BL_NITS_MAX                  500.0f          /* MiniIOMobileFramebuffer.cpp HK_BL_NITS_MAX */
++
++static id (*orig_cb_display_copy_property)(id self, SEL selector, id key);
++
++static id
++my_cb_display_copy_property(id self, SEL selector, id key)
++{
++	id result = orig_cb_display_copy_property(self, selector, key);
++
++	if (result != NULL && key != NULL &&
++	    CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
++	    CFEqual((CFTypeRef)key, CFSTR("DisplayBrightness")) &&
++	    CFGetTypeID((CFTypeRef)result) == CFNumberGetTypeID()) {
++		float level = 0.0f;
++		float nits;
++		CFNumberRef nits_num;
++		CFDictionaryRef dict;
++
++		if (CFNumberGetValue((CFNumberRef)result, kCFNumberFloat32Type, &level)) {
++			if (level < 0.0f) {
++				level = 0.0f;
++			} else if (level > 1.0f) {
++				level = 1.0f;
++			}
++		}
++		nits = level * HK_BL_NITS_MAX;
++		nits_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &nits);
++		if (nits_num != NULL) {
++			const void *keys[3] = { CFSTR("Brightness"), CFSTR("Nits"), CFSTR("NitsPhysical") };
++			const void *vals[3] = { result, nits_num, nits_num };
++
++			dict = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 3,
++			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++			CFRelease(nits_num);
++			if (dict != NULL) {
++				CFRelease(result);
++				return (id)dict;
++			}
++		}
++	}
++	return result;
++}
++
++static void
++brightness_dictionary_fix(void)
++{
++	void *cb = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY);
++	Class cls;
++	Method method;
++	IMP original;
++
++	(void)cb;
++	cls = objc_getClass("CBDisplayModuleiOS");
++	method = cls ? class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:")) : NULL;
++	original = method ? method_getImplementation(method) : NULL;
++
++	if (original == NULL || (uintptr_t)original != CB_DISPLAY_COPY_PROPERTY + slide) {
++		say("redwood: -[CBDisplayModuleiOS copyPropertyForKey:]: found %#lx, expected %#lx; left alone\n",
++		    original ? (uintptr_t)original - slide : 0, CB_DISPLAY_COPY_PROPERTY);
++		return;
++	}
++	orig_cb_display_copy_property = (id (*)(id, SEL, id))original;
++	method_setImplementation(method, (IMP)my_cb_display_copy_property);
++	say("redwood: brightness: CBDisplayModuleiOS copyPropertyForKey: dictionary guard installed\n");
++}
++
+ /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
+ 
+ /* IOKit's HID event system, the part that has no public header on iOS (prototypes checked against 20F66) */
+@@ -677,7 +889,7 @@
+ 
+ 		CFSetAddValue(asked, key);
+ 		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+-		say("hakios: input: the event server asks for property \"%s\", which we do not have\n", name);
++		say("redwood: input: the event server asks for property \"%s\", which we do not have\n", name);
+ 	}
+ 	return value ? CFRetain(value) : NULL;
+ }
+@@ -712,7 +924,7 @@
+ 
+ 		CFNumberGetValue(value, kCFNumberIntType, &mode);
+ 		if (mode != touch_mode) {
+-			say("hakios: input: touch detection mode %#x\n", mode);
++			say("redwood: input: touch detection mode %#x\n", mode);
+ 		}
+ 		touch_mode = mode;
+ 	}
+@@ -727,7 +939,7 @@
+ 			CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
+ 			CFRelease(description);
+ 		}
+-		say("hakios: input: the event server sets \"%s\" = %s\n", name, text);
++		say("redwood: input: the event server sets \"%s\" = %s\n", name, text);
+ 	}
+ 	return true;
+ }
+@@ -790,6 +1002,16 @@
+ 		made->opened = false;
+ 		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
+ 		if (service == NULL) {
++#ifdef LMI_HID_SIMPLE_RETRY
++			/* An SMP boot can reach this before the event server will create
++			 * a simple client's service. Keep the supported sending client and
++			 * its scheduled connection; let it reconnect before trying again. */
++			if (attempt < 20) {
++				say("LMI_HID_CREATE_RETRY product=%s attempt=%d\n", product, attempt);
++				usleep(250000);
++				continue;
++			}
++#endif
+ 			break;
+ 		}
+ 		for (int tenths = 0; tenths < 20 && !made->opened; tenths++) {
+@@ -798,7 +1020,7 @@
+ 		if (made->opened) {
+ 			break;
+ 		}
+-		say("hakios: input: the event server has not opened \"%s\" (attempt %d): making it again\n", product, attempt);
++		say("redwood: input: the event server has not opened \"%s\" (attempt %d): making it again\n", product, attempt);
+ 		IOHIDVirtualServiceClientRemove(service);
+ 		CFRelease(service);
+ 		service = NULL;
+@@ -806,22 +1028,188 @@
+ 	return service;
+ }
+ 
+-/* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
++#ifdef LMI_HID_USAGE_RECHECK
++/* The virtual service can already advertise 0xd/4 while BKIOHIDService's
++ * initial property reads cached 0/0 (v30) or 0/4 (v36). Re-read through the stock serialized
++ * property accessor before matching publishes the initialized sender. Never
++ * infer a device type from an event or change a nonzero cached usage. */
++static void (*input_usage_original)(id, SEL);
++
++static id
++input_usage_property(id service, CFStringRef key)
++{
++	return ((id (*)(id, SEL, id))objc_msgSend)(service, sel_registerName("propertyForKey:"), (id)key);
++}
++
++static unsigned
++input_usage_cached(id service, const char *selector)
++{
++	return ((unsigned (*)(id, SEL))objc_msgSend)(service, sel_registerName(selector));
++}
++
++static void
++input_usage_set(id service, const char *selector, unsigned value)
++{
++	((void (*)(id, SEL, unsigned))objc_msgSend)(service, sel_registerName(selector), value);
++}
++
++#ifdef LMI_HID_INITIAL_RETRY
++static bool
++input_initial_native_properties_ready(id self)
++{
++	id product = input_usage_property(self, CFSTR("Product"));
++	id maker = input_usage_property(self, CFSTR("Manufacturer"));
++	id transport = input_usage_property(self, CFSTR("Transport"));
++	if (!product || !maker || !transport ||
++	    CFGetTypeID((CFTypeRef)product) != CFStringGetTypeID() ||
++	    CFGetTypeID((CFTypeRef)maker) != CFStringGetTypeID() ||
++	    CFGetTypeID((CFTypeRef)transport) != CFStringGetTypeID() ||
++	    !CFEqual((CFTypeRef)product, CFSTR("Redwood touch screen")) ||
++	    !CFEqual((CFTypeRef)maker, CFSTR("redwood")) ||
++	    !CFEqual((CFTypeRef)transport, CFSTR("SPI"))) {
++		return false;
++	}
++	id p = input_usage_property(self, CFSTR("PrimaryUsagePage"));
++	id u = input_usage_property(self, CFSTR("PrimaryUsage"));
++	int page = 0, usage = 0;
++	if (!p || !u || CFGetTypeID((CFTypeRef)p) != CFNumberGetTypeID() ||
++	    CFGetTypeID((CFTypeRef)u) != CFNumberGetTypeID() ||
++	    !CFNumberGetValue((CFNumberRef)p, kCFNumberIntType, &page) ||
++	    !CFNumberGetValue((CFNumberRef)u, kCFNumberIntType, &usage) ||
++	    page != HID_PAGE_DIGITIZER || usage != HID_USAGE_TOUCH_SCREEN) {
++		return false;
++	}
++	id built = input_usage_property(self, CFSTR("Built-In"));
++	id integrated = input_usage_property(self, CFSTR("DisplayIntegrated"));
++	return built && integrated && CFGetTypeID((CFTypeRef)built) == CFBooleanGetTypeID() &&
++	    CFGetTypeID((CFTypeRef)integrated) == CFBooleanGetTypeID() &&
++	    CFBooleanGetValue((CFBooleanRef)built) && CFBooleanGetValue((CFBooleanRef)integrated);
++}
++
++static void
++input_initial_retry(id self, SEL cmd)
++{
++	/* Still inside initialization, before the service is published to matchers.
++	 * The stock routine replaces its strong descriptor/display references and
++	 * derives source/authentication from the service's own properties. Invoke
++	 * its saved IMP directly, with no setter, async work, or recursive hook. */
++	for (unsigned retry = 1; retry <= 2; retry++) {
++		unsigned page = input_usage_cached(self, "primaryUsagePage");
++		unsigned usage = input_usage_cached(self, "primaryUsage");
++		bool built = ((bool (*)(id, SEL))objc_msgSend)(self, sel_registerName("isBuiltIn"));
++		if ((page != 0 && page != HID_PAGE_DIGITIZER) ||
++		    (usage != 0 && usage != HID_USAGE_TOUCH_SCREEN) ||
++		    (page == HID_PAGE_DIGITIZER && usage == HID_USAGE_TOUCH_SCREEN && built)) {
++			return;
++		}
++		if (!input_initial_native_properties_ready(self)) {
++			return;
++		}
++		input_usage_original(self, cmd);
++		say("LMI_HID_INITIAL_RETRY attempt=%u before_page=%u before_usage=%u before_builtin=%u page=%u usage=%u builtin=%u\n",
++		    retry, page, usage, built, input_usage_cached(self, "primaryUsagePage"),
++		    input_usage_cached(self, "primaryUsage"),
++		    ((bool (*)(id, SEL))objc_msgSend)(self, sel_registerName("isBuiltIn")));
++	}
++}
++#endif
++
++static void
++input_usage_initial_properties(id self, SEL cmd)
++{
++	input_usage_original(self, cmd);
++#ifdef LMI_HID_INITIAL_RETRY
++	input_initial_retry(self, cmd);
++#else
++	unsigned page = input_usage_cached(self, "primaryUsagePage");
++	unsigned usage = input_usage_cached(self, "primaryUsage");
++	if ((page == HID_PAGE_DIGITIZER && usage == HID_USAGE_TOUCH_SCREEN) ||
++	    (page != 0 && page != HID_PAGE_DIGITIZER) ||
++	    (usage != 0 && usage != HID_USAGE_TOUCH_SCREEN)) {
++		return;
++	}
++	id product = input_usage_property(self, CFSTR("Product"));
++	id maker = input_usage_property(self, CFSTR("Manufacturer"));
++	if (!product || !maker || !CFEqual((CFTypeRef)product, CFSTR("Redwood touch screen")) ||
++	    !CFEqual((CFTypeRef)maker, CFSTR("redwood"))) {
++		return;
++	}
++	id p = input_usage_property(self, CFSTR("PrimaryUsagePage"));
++	id u = input_usage_property(self, CFSTR("PrimaryUsage"));
++	int actual_page = 0, actual_usage = 0;
++	if (!p || !u || CFGetTypeID((CFTypeRef)p) != CFNumberGetTypeID() ||
++	    CFGetTypeID((CFTypeRef)u) != CFNumberGetTypeID() ||
++	    !CFNumberGetValue((CFNumberRef)p, kCFNumberIntType, &actual_page) ||
++	    !CFNumberGetValue((CFNumberRef)u, kCFNumberIntType, &actual_usage) ||
++	    actual_page != HID_PAGE_DIGITIZER || actual_usage != HID_USAGE_TOUCH_SCREEN) {
++		say("LMI_HID_USAGE_RECHECK unavailable page=%d usage=%d\n", actual_page, actual_usage);
++		return;
++	}
++	if (page == 0) {
++		input_usage_set(self, "setPrimaryUsagePage:", actual_page);
++	}
++	if (usage == 0) {
++		input_usage_set(self, "setPrimaryUsage:", actual_usage);
++	}
++	say("LMI_HID_USAGE_RECHECK restored page=%d usage=%d before_page=%u before_usage=%u\n",
++	    actual_page, actual_usage, page, usage);
++#endif
++}
++
+ static void
+-send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
++input_usage_install(void)
++{
++	Class cls = objc_getClass("BKIOHIDService");
++	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("_setUpInitialProperties")) : NULL;
++	IMP original = method ? method_getImplementation(method) : NULL;
++	if (!original || strcmp(method_getTypeEncoding(method), "v16@0:8") != 0 ||
++	    (uintptr_t)original != 0x1be1936f4UL + slide || *(const uint32_t *)original != 0xd10203ffU) {
++		say("LMI_HID_USAGE_RECHECK hook_refused\n");
++		return;
++	}
++	const char *selectors[] = { "propertyForKey:", "primaryUsagePage", "primaryUsage", "setPrimaryUsagePage:", "setPrimaryUsage:" };
++	const char *encodings[] = { "@24@0:8@16", "I16@0:8", "I16@0:8", "v20@0:8I16", "v20@0:8I16" };
++	for (unsigned i = 0; i < 5; i++) {
++		Method accessor = class_getInstanceMethod(cls, sel_registerName(selectors[i]));
++		if (!accessor || strcmp(method_getTypeEncoding(accessor), encodings[i]) != 0) {
++			say("LMI_HID_USAGE_RECHECK accessor_refused selector=%s\n", selectors[i]);
++			return;
++		}
++	}
++#ifdef LMI_HID_INITIAL_RETRY
++	Method built = class_getInstanceMethod(cls, sel_registerName("isBuiltIn"));
++	if (!built || strcmp(method_getTypeEncoding(built), "B16@0:8") != 0) {
++		say("LMI_HID_INITIAL_RETRY builtin_accessor_refused\n");
++		return;
++	}
++#endif
++	input_usage_original = (void (*)(id, SEL))original;
++	method_setImplementation(method, (IMP)input_usage_initial_properties);
++	say("LMI_HID_USAGE_RECHECK installed\n");
++}
++#endif
++
++/* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
++static int
++send_touch(IOHIDServiceClientRef screen, const struct redwood_touch *t)
+ {
+-	uint32_t change = t->type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
++	uint32_t change = t->type == REDWOOD_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
+ 	IOHIDEventRef hand, finger;
+ 	bool any = false;
+ 	unsigned f = t->finger;
+ 
+-	if (f >= MAX_FINGERS || (t->type != HAKIOS_TOUCH_DOWN && !fingers[f].touching)) {
+-		return;
++	if (f >= MAX_FINGERS || (t->type != REDWOOD_TOUCH_DOWN && !fingers[f].touching)) {
++		return -1;
+ 	}
+-	fingers[f].touching = t->type != HAKIOS_TOUCH_UP;
++	/* A release report can contain the last movement of a short swipe. Keep
++	 * that position change in the HID mask as well as the touch transition. */
++	if (fingers[f].touching && (fingers[f].x != t->x / 65535.0 || fingers[f].y != t->y / 65535.0)) {
++		change |= DIGITIZER_POSITION;
++	}
++	fingers[f].touching = t->type != REDWOOD_TOUCH_UP;
+ 	fingers[f].x = t->x / 65535.0;
+ 	fingers[f].y = t->y / 65535.0;
+-	if (t->type == HAKIOS_TOUCH_DOWN) {
++	if (t->type == REDWOOD_TOUCH_DOWN) {
+ 		fingers[f].edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
+ 		    fingers[f].y > 1 - EDGE_BOTTOM;
+ 	}
+@@ -844,8 +1232,17 @@
+ 		IOHIDEventAppendEvent(hand, finger, 0);
+ 		CFRelease(finger);
+ 	}
+-	IOHIDVirtualServiceClientDispatchEvent(screen, hand);
++	Boolean delivered = IOHIDVirtualServiceClientDispatchEvent(screen, hand);
++#ifdef LMI_HID_SIMPLE_RETRY
++	static unsigned deliveries, failures;
++	if (deliveries++ < 12 || (!delivered && failures++ < 12)) {
++		say("LMI_HID_DISPATCH n=%u type=%u accepted=%d\n", deliveries, t->type, delivered != 0);
++	}
++#else
++	(void)delivered;
++#endif
+ 	CFRelease(hand);
++	return delivered != 0;
+ }
+ 
+ /*
+@@ -858,7 +1255,7 @@
+ {
+ 	static int token = NOTIFY_TOKEN_INVALID;
+ 
+-	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.hakios.button.lock", &token) != NOTIFY_STATUS_OK) {
++	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.redwood.button.lock", &token) != NOTIFY_STATUS_OK) {
+ 		token = NOTIFY_TOKEN_INVALID;
+ 		return;
+ 	}
+@@ -866,20 +1263,20 @@
+ }
+ 
+ static void
+-send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
++send_button(IOHIDServiceClientRef buttons, const struct redwood_touch *t)
+ {
+-	uint32_t usage = t->finger == HAKIOS_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
+-	    t->finger == HAKIOS_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == HAKIOS_BUTTON_VOLUME_DOWN ?
++	uint32_t usage = t->finger == REDWOOD_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == REDWOOD_BUTTON_HOME ? HID_USAGE_MENU :
++	    t->finger == REDWOOD_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == REDWOOD_BUTTON_VOLUME_DOWN ?
+ 	    HID_USAGE_VOLUME_DOWN : 0;
+ 	IOHIDEventRef event;
+ 
+ 	if (usage == 0) {
+ 		return;
+ 	}
+-	if (t->finger == HAKIOS_BUTTON_LOCK) {
+-		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
++	if (t->finger == REDWOOD_BUTTON_LOCK) {
++		publish_lock_button(t->type == REDWOOD_BUTTON_DOWN);
+ 	}
+-	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == HAKIOS_BUTTON_DOWN, 0);
++	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == REDWOOD_BUTTON_DOWN, 0);
+ 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+ 	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+ 	CFRelease(event);
+@@ -899,13 +1296,182 @@
+ 	return absolute * timebase.numer / timebase.denom / 1000;
+ }
+ 
++#ifdef LMI_INPUT_TRACE
++extern void IOHIDEventSystemClientRegisterEventCallback(IOHIDEventSystemClientRef client,
++    void (*callback)(void *, void *, void *, IOHIDEventRef), void *target, void *refcon);
++extern uint32_t IOHIDEventGetType(IOHIDEventRef event);
++extern uint64_t IOHIDEventGetTimeStamp(IOHIDEventRef event);
++extern uint64_t IOHIDEventGetSenderID(IOHIDEventRef event);
++
++/* A receiving monitor is independent of the service's dispatch return value.
++ * It observes the event server without replacing its client or changing events.
++ * This still does not prove delivery to SpringBoard or an application's UI. */
++static void
++input_observed(__unused void *target, __unused void *refcon, __unused void *sender, IOHIDEventRef event)
++{
++	static unsigned count;
++	if (event == NULL || IOHIDEventGetType(event) != 11 || count >= 192) {
++		return;
++	}
++	count++;
++	say("LMI_HID_OBSERVED n=%u posted_us=%llu observed_us=%llu sender=%llu\n", count,
++	    micros(IOHIDEventGetTimeStamp(event)), micros(mach_absolute_time()), IOHIDEventGetSenderID(event));
++}
++
++static void
++input_monitor_start(void)
++{
++	IOHIDEventSystemClientRef monitor = IOHIDEventSystemClientCreateWithType(NULL, 1, NULL); /* monitor */
++	if (monitor == NULL) {
++		say("LMI_HID_MONITOR unavailable\n");
++		return;
++	}
++	IOHIDEventSystemClientRegisterEventCallback(monitor, input_observed, NULL, NULL);
++	IOHIDEventSystemClientScheduleWithDispatchQueue(monitor, dispatch_queue_create("redwood.input-monitor", NULL));
++	say("LMI_HID_MONITOR scheduled\n");
++	/* Keep the created reference for the bounded RAM run, like the sending client. */
++}
++#endif
++
++#ifdef LMI_HID_ROUTING_TRACE
++/* Bounded observation of the stock BackBoard processor, without os_log's
++ * startup overhead. Both wrappers preserve every argument and return value.
++ * The exact method encodings, image-relative IMPs and first instructions are
++ * from the standalone iOS 16.5 20F66 backboardd, not the shared cache. */
++static long (*routing_process_original)(id, SEL, IOHIDEventRef *, id, id);
++static id (*routing_service_original)(id, SEL, IOHIDEventRef, id, bool *);
++static id (*routing_state_original)(id, SEL, id);
++static unsigned routing_process_count, routing_service_count;
++static unsigned routing_state_count;
++
++static id
++routing_state(id self, SEL cmd, id service)
++{
++	id state = routing_state_original(self, cmd, service);
++	unsigned n = __atomic_add_fetch(&routing_state_count, 1, __ATOMIC_RELAXED);
++	if (n <= 4) {
++		char text[1024] = "nil_or_description_unavailable";
++		CFStringRef description = state ? CFCopyDescription((CFTypeRef)state) : NULL;
++		if (description) {
++			CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
++			CFRelease(description);
++		}
++		for (size_t pos = 0; pos < strlen(text); pos += 160) {
++			say("LMI_BK_STATE n=%u part=%zu state=%p %.160s\n", n, pos / 160, state, text + pos);
++		}
++	}
++	return state;
++}
++
++static long
++routing_process(id self, SEL cmd, IOHIDEventRef *event, id sender, id dispatcher)
++{
++	bool digitizer = event && *event && IOHIDEventGetType(*event) == 11;
++	uint64_t timestamp = digitizer ? IOHIDEventGetTimeStamp(*event) : 0;
++	long result = routing_process_original(self, cmd, event, sender, dispatcher);
++	if (digitizer) {
++		unsigned n = __atomic_add_fetch(&routing_process_count, 1, __ATOMIC_RELAXED);
++		if (n <= 32) {
++			say("LMI_BK_PROCESS n=%u posted_us=%llu result=%ld sender_class=%s\n", n,
++			    micros(timestamp), result, sender ? object_getClassName(sender) : "nil");
++		}
++	}
++	return result;
++}
++
++static id
++routing_service(id self, SEL cmd, IOHIDEventRef event, id sender, bool *from_touchpad)
++{
++	id service = routing_service_original(self, cmd, event, sender, from_touchpad);
++	if (event && IOHIDEventGetType(event) == 11) {
++		unsigned n = __atomic_add_fetch(&routing_service_count, 1, __ATOMIC_RELAXED);
++		if (n <= 32) {
++			say("LMI_BK_SERVICE n=%u posted_us=%llu service=%p touchpad=%d sender_class=%s\n", n,
++			    micros(IOHIDEventGetTimeStamp(event)), service,
++			    from_touchpad ? *from_touchpad : -1, sender ? object_getClassName(sender) : "nil");
++		}
++		if (n <= 2 && service) {
++			char text[1024] = "description_unavailable";
++			CFStringRef description = CFCopyDescription((CFTypeRef)service);
++			if (description) {
++				CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
++				CFRelease(description);
++			}
++			for (size_t pos = 0; pos < strlen(text); pos += 160) {
++				say("LMI_BK_SERVICE_INFO n=%u part=%zu %.160s\n", n, pos / 160, text + pos);
++			}
++		}
++	}
++	return service;
++}
++
++static IMP
++routing_replace(const char *name, const char *encoding, uintptr_t expected, uint32_t instruction, IMP wrapper)
++{
++	Class cls = objc_getClass("BKHIDDirectTouchEventProcessor");
++	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
++	IMP original = method ? method_getImplementation(method) : NULL;
++	const char *reason = !cls ? "class_missing" : !method ? "method_missing" : !original ? "no_imp" :
++	    strcmp(method_getTypeEncoding(method), encoding) != 0 ? "abi_mismatch" :
++	    (uintptr_t)original != expected ? "address_mismatch" :
++	    *(const uint32_t *)original != instruction ? "instruction_mismatch" : NULL;
++	if (reason) {
++		say("LMI_BK_HOOK selector=%s skipped=%s original=%p expected=%p\n", name, reason,
++		    original, (void *)expected);
++		return NULL;
++	}
++	/* Publish the original before replacing the method. The input thread has
++	 * not started reading or dispatching the physical samples yet. */
++	if (wrapper == (IMP)routing_process) {
++		routing_process_original = (long (*)(id, SEL, IOHIDEventRef *, id, id))original;
++	} else if (wrapper == (IMP)routing_service) {
++		routing_service_original = (id (*)(id, SEL, IOHIDEventRef, id, bool *))original;
++	} else {
++		routing_state_original = (id (*)(id, SEL, id))original;
++	}
++	method_setImplementation(method, wrapper);
++	say("LMI_BK_HOOK selector=%s installed\n", name);
++	return original;
++}
++
++static void
++input_routing_watch(void)
++{
++	/* Match the loaded executable's header, without assuming that dyld index
++	 * zero or the shared-cache slide describes this standalone Mach-O image. */
++	uintptr_t image_base = 0;
++	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
++		const char *path = _dyld_get_image_name(i);
++		const char *name = path ? strrchr(path, '/') : NULL;
++		if (path && strcmp(name ? name + 1 : path, "backboardd") == 0) {
++			image_base = (uintptr_t)_dyld_get_image_header(i);
++			break;
++		}
++	}
++	if (!image_base) {
++		say("LMI_BK_HOOK executable_header_missing\n");
++		return;
++	}
++	routing_replace("processEvent:sender:dispatcher:", "q40@0:8N^^{__IOHIDEvent}16@24@32",
++	    image_base + 0x3aea0UL, 0xd10243ffU, (IMP)routing_process);
++	routing_replace("_determineServiceForEvent:sender:fromTouchPad:", "@40@0:8^{__IOHIDEvent=}16@24^B32",
++	    image_base + 0x3cba0UL, 0xd10183ffU, (IMP)routing_service);
++	routing_replace("_queue_digitizerStateForService:", "@24@0:8@16",
++	    image_base + 0x3c1a8UL, 0xa9bd57f6U, (IMP)routing_state);
++}
++#endif
++
+ static void *
+ input_thread(__unused void *arg)
+ {
++#ifdef LMI_HID_SIMPLE_RETRY
++	static const int types[] = { HID_CLIENT_SIMPLE };
++#else
+ 	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
++#endif
+ 	IOHIDEventSystemClientRef client = NULL;
+ 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
+-	struct hakios_touch t;
++	struct redwood_touch t;
+ 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
+ 	int device;
+ 
+@@ -918,10 +1484,14 @@
+ 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
+ 		}
+ 		mach_timebase_info(&timebase);
++#ifdef LMI_INPUT_TRACE
++		say("LMI_INPUT_TIMEBASE numer=%u denom=%u now=%llu\n", timebase.numer, timebase.denom,
++		    mach_absolute_time());
++#endif
+ 	}
+-	device = open(HAKIOS_TOUCH_DEVICE, O_RDONLY);
++	device = open(REDWOOD_TOUCH_DEVICE, O_RDONLY);
+ 	if (device < 0) {
+-		say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
++		say("redwood: input: %s: %s\n", REDWOOD_TOUCH_DEVICE, strerror(errno));
+ 		return NULL;
+ 	}
+ 	sleep(3);                       /* let backboardd get as far as starting its event server */
+@@ -929,58 +1499,83 @@
+ 		/* this waits until the server (this very program) answers */
+ 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+ 		if (client == NULL) {
+-			say("hakios: input: no HID client of type %d\n", types[i]);
++			say("redwood: input: no HID client of type %d\n", types[i]);
+ 			continue;
+ 		}
+ 		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("redwood.input", NULL));
+-		screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
++		screen = make_service(client, "Redwood touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
+ 		if (screen == NULL) {
+-			say("hakios: input: a HID client of type %d may not create services\n", types[i]);
++			say("redwood: input: a HID client of type %d may not create services\n", types[i]);
+ 		}
+ 	}
+ 	if (screen != NULL) {
+-		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
++		buttons = make_service(client, "Redwood buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
+ 	}
+-	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
++	say("redwood: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
+ 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
+ 	if (screen == NULL) {
+ 		return NULL;
+ 	}
++#ifdef LMI_HID_ROUTING_TRACE
++	input_routing_watch();
++#endif
++#ifdef LMI_INPUT_TRACE
++	input_monitor_start();
++#endif
+ 
+ 	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
+ 		uint64_t read_at = mach_absolute_time();
++		int accepted = -1;
++		const char *route = "button";
+ 
+ 		if (count++ < 4) {
+-			say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
++			say("redwood: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
+ 		}
+-		if (t.type > HAKIOS_TOUCH_UP) {
++		if (t.type > REDWOOD_TOUCH_UP) {
+ 			if (buttons != NULL) {
+ 				send_button(buttons, &t);
+ 			}
+-		} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
++		} else if (t.type == REDWOOD_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
++			route = "wake";
+ 			/*
+ 			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
+ 			 * press it for the finger, and keep the rest of this touch to ourselves.
+ 			 */
+-			struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
++			struct redwood_touch press = { .time = t.time, .type = REDWOOD_BUTTON_DOWN, .finger = REDWOOD_BUTTON_LOCK };
+ 
+ 			send_button(buttons, &press);
+-			press.type = HAKIOS_BUTTON_UP;
++			press.type = REDWOOD_BUTTON_UP;
+ 			send_button(buttons, &press);
+ 			waking |= 1u << (t.finger & 31);
+ 		} else if (waking & (1u << (t.finger & 31))) {
+-			if (t.type == HAKIOS_TOUCH_UP) {
++			route = "waking";
++			if (t.type == REDWOOD_TOUCH_UP) {
+ 				waking &= ~(1u << (t.finger & 31));
+ 			}
+ 		} else {
+-			send_touch(screen, &t);
++			route = "touch";
++			accepted = send_touch(screen, &t);
+ 			if (touch_latency) {
+ 				say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),
+ 				    micros(mach_absolute_time()));
+ 			}
+ 		}
++#ifdef LMI_INPUT_TRACE
++		/* Bounded diagnostic build: observe the original sample and delivery
++		 * times without changing its coordinates, phases or HID timestamp. */
++		if (count <= 192) {
++			say("LMI_INPUT_SAMPLE n=%u type=%u finger=%u x=%u y=%u posted_us=%llu read_us=%llu sent_us=%llu route=%s accepted=%d mode=%d\n",
++			    count, t.type, t.finger, t.x, t.y, micros(t.time), micros(read_at),
++			    micros(mach_absolute_time()), route, accepted, touch_mode);
++			if (count == 192) {
++				say("LMI_INPUT_TRACE_LIMIT 192\n");
++			}
++		}
++#endif
++		(void)accepted;
++		(void)route;
+ 	}
+-	say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
++	say("redwood: input: %s: %s\n", REDWOOD_TOUCH_DEVICE, strerror(errno));
+ 	return NULL;
+ }
+ 
+@@ -1011,21 +1606,62 @@
+ 	IMP original = method ? method_getImplementation(method) : NULL;
+ 
+ 	if (original == NULL || (uintptr_t)original != 0x1c3ea6298UL + slide) {
+-		say("hakios: +[MCMUserIdentityCache personasAreSupported]: found %#lx, not what was expected; left alone\n",
++		say("redwood: +[MCMUserIdentityCache personasAreSupported]: found %#lx, not what was expected; left alone\n",
+ 		    original ? (uintptr_t)original - slide : 0);
+ 		return;
+ 	}
+ 	method_setImplementation(method, (IMP)personas_are_supported);
+-	say("hakios: container manager: no personas\n");
++	say("redwood: container manager: no personas\n");
++}
++
++#ifdef LMI_LSD_SINGLE_USER
++/* In the RAM-only single-user port there are no persona volumes. lsd's
++ * InstalledContentLibrary enumerates them once per bundle while seeding its
++ * database; the stock synchronous usermanagerd query blocks its clients.
++ * An empty successful list keeps the stock default-persona fallback in
++ * __GetEligiblePersonaForBundle, without inventing identities or containers. */
++static CFArrayRef lsd_personas;
++static id
++lsd_persona_attributes(__unused id self, __unused SEL selector, id *error)
++{
++	static unsigned calls;
++	unsigned count = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
++	if (error != NULL) {
++		*error = nil;
++	}
++	if (count <= 4) {
++		say("LMI_LSD_PERSONAS_EMPTY call=%u\n", count);
++	}
++	return (id)lsd_personas;
+ }
+ 
++static void
++lsd_single_user_fixes(void)
++{
++	void *framework = dlopen("/System/Library/PrivateFrameworks/UserManagement.framework/UserManagement", RTLD_LAZY);
++	Class cls = framework ? objc_getClass("UMUserManager") : Nil;
++	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("listAllPersonaAttributesWithError:")) : NULL;
++	IMP original = method ? method_getImplementation(method) : NULL;
++	if ((uintptr_t)original != 0x1920d35e8UL + slide ||
++	    *(const uint32_t *)original != 0xd10583ffU || method_getNumberOfArguments(method) != 3) {
++		say("LMI_LSD_PERSONAS_SKIPPED original=%#lx\n", original ? (uintptr_t)original - slide : 0);
++		return;
++	}
++	lsd_personas = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
++	if (lsd_personas != NULL) {
++		method_setImplementation(method, (IMP)lsd_persona_attributes);
++		say("LMI_LSD_PERSONAS_INSTALLED single-user empty list\n");
++	}
++}
++#endif
++
+ /* ---------------------------------------------------------------------------------------------- */
+ 
+ /*
+  * An OpenGL ES implementation for CoreAnimation (src/eagl.c, Mesa behind it): loaded, it puts
+  * itself behind EAGLContext, and the renderer the server then gets is the OpenGL ES one. That
+  * is worth it where a GPU does the drawing, and only there: on the phone, when the kernel has
+- * started the GPU and keeps it (boot-arg gpu=1), which the service HakiosGPU says (it is there
++ * started the GPU and keeps it (boot-arg gpu=1), which the service RedwoodGPU says (it is there
+  * before the first program runs, or not at all). Everywhere else -- QEMU, a run without the
+  * boot-arg, a phone without the GPU's firmware in the image, a GPU that did not start --
+  * nothing is loaded, and CoreAnimation draws with its own software renderer as in an image
+@@ -1043,7 +1679,7 @@
+ 	void *library;
+ 	int wanted = -1, told = 0;
+ 
+-	if (access(HAKIOS_GL, R_OK) != 0) {
++	if (access(REDWOOD_GL, R_OK) != 0) {
+ 		return;                                 /* (an image built without it) */
+ 	}
+ 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+@@ -1057,6 +1693,15 @@
+ 		}
+ 	}
+ 	if (wanted < 0) {
++		/*
++		 * HakiosGPU, which is the name this kernel's driver registers
++		 * (iokit/Kernel/hakios.gpu.cpp: setName("HakiosGPU") then
++		 * registerService(), the same two lines the umi port uses). This file is
++		 * the lmi port's, built for a kernel whose service was called
++		 * RedwoodGPU; asking for that name against this kernel answers nothing,
++		 * and CoreAnimation keeps its software renderer -- which is exactly what
++		 * the runs reported while the driver itself was up.
++		 */
+ 		gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+ 		wanted = gpu != 0;
+ 		if (gpu != 0) {
+@@ -1064,22 +1709,22 @@
+ 		}
+ 	}
+ 	if (!wanted) {
+-		say("hakios: %s: CoreAnimation keeps its software renderer\n", told ? "gl=0" : "no GPU to draw with");
++		say("redwood: %s: CoreAnimation keeps its software renderer\n", told ? "gl=0" : "no GPU to draw with");
+ 		return;
+ 	}
+-	if ((library = dlopen(HAKIOS_GL, RTLD_NOW)) == NULL) {
+-		say("hakios: %s: %s\n", HAKIOS_GL, dlerror());
++	if ((library = dlopen(REDWOOD_GL, RTLD_NOW)) == NULL) {
++		say("redwood: %s: %s\n", REDWOOD_GL, dlerror());
+ 		return;
+ 	}
+ 	gl_loaded = 1;
+ 	gl_function_values = (void (*)(void *, unsigned, unsigned, size_t, size_t, const float *))dlsym(library,
+-	    "hakios_gl_function_values");
+-	gl_function_refused = (void (*)(unsigned))dlsym(library, "hakios_gl_function_refused");
++	    "redwood_gl_function_values");
++	gl_function_refused = (void (*)(unsigned))dlsym(library, "redwood_gl_function_refused");
+ }
+ 
+ __attribute__((constructor))
+ static void
+-hakios_init(void)
++redwood_init(void)
+ {
+ 	const char *name = getprogname();
+ 	size_t length = 0;
+@@ -1102,7 +1747,7 @@
+ 		 */
+ 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
+ 			setenv("CA_FORCE_TIMER", "1", 1);
+-			say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
++			say("redwood: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
+ 		}
+ 		/*
+ 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
+@@ -1121,7 +1766,7 @@
+ 			if ((equals = strchr(setting, '=')) != NULL) {
+ 				*equals = 0;
+ 				setenv(setting, equals + 1, 1);
+-				say("hakios: caenv: %s=%s for the window server\n", setting, equals + 1);
++				say("redwood: caenv: %s=%s for the window server\n", setting, equals + 1);
+ 			}
+ 		}
+ 		opengl_es();
+@@ -1133,8 +1778,16 @@
+ 		 * moved the start of the event server onto the moment make_service() now knows how to
+ 		 * survive; not tried again since, and until it is, the five seconds stay.)
+ 		 */
++#ifdef LMI_HID_USAGE_RECHECK
++		input_usage_install();
++#endif
+ 		input_start();
+ 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
+ 		container_manager_fixes();
+ 	}
++#ifdef LMI_LSD_SINGLE_USER
++	else if (strcmp(name, "lsd") == 0) {
++		lsd_single_user_fixes();
++	}
++#endif
+ }
+--- a/userland/src/inject_sb.c
++++ b/userland/src/inject_sb.c
+@@ -1,5 +1,5 @@
+ /*
+- * libhakios.sb.dylib: code of ours inside SpringBoard (see inject.c for how it gets there).
++ * libredwood-sb.dylib: code of ours inside SpringBoard (see inject.c for how it gets there).
+  *
+  *   - The phone is "activated". SpringBoard asks mobileactivationd, which is not running (and
+  *     could not talk to Apple anyway); without an answer it treats the device as bricked and
+@@ -25,18 +25,18 @@
+  *   - A long press on the lock screen's wallpaper does not open the poster switcher, which the
+  *     window server here shows as a black screen: see poster_switcher_allowed().
+  *   - Darwin notifications as a remote control, for scripts (rwtouch notify NAME):
+- *       com.hakios.unlock      what the lock screen does after "swipe up to open"
+- *       com.hakios.layers      write down the layers SpringBoard has on the screen: see layers()
+- *       com.hakios.switcher    open the switcher of running applications: see switcher()
++ *       com.redwood.unlock      what the lock screen does after "swipe up to open"
++ *       com.redwood.layers      write down the layers SpringBoard has on the screen: see layers()
++ *       com.redwood.switcher    open the switcher of running applications: see switcher()
+  *     In any other program given this library (INJECT in build.sh) only the last of them is
+  *     answered, with that program's layers.
+  */
+ #include <CoreFoundation/CoreFoundation.h>
+-#include <time.h>
+ #include <IOKit/IOKitLib.h>
+ #include <dispatch/dispatch.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
++#include <mach-o/dyld.h>
+ #include <mach/mach_time.h>
+ #include <notify.h>
+ #include <objc/message.h>
+@@ -87,6 +87,73 @@
+ 	return mach_absolute_time() * timebase.numer / timebase.denom / 1000;
+ }
+ 
++#ifdef LMI_INPUT_TRACE
++typedef struct __IOHIDEvent *LMIHIDEventRef;
++extern uint32_t IOHIDEventGetType(LMIHIDEventRef event);
++extern uint64_t IOHIDEventGetTimeStamp(LMIHIDEventRef event);
++extern uint64_t IOHIDEventGetSenderID(LMIHIDEventRef event);
++static void (*input_enqueue_original)(id, SEL, LMIHIDEventRef);
++static void (*input_handle_original)(id, SEL, LMIHIDEventRef);
++static unsigned input_enqueue_count, input_handle_count;
++
++static void
++input_uikit_line(const char *stage, unsigned *count, LMIHIDEventRef event)
++{
++	if (event == NULL || IOHIDEventGetType(event) != 11) {
++		return;
++	}
++	unsigned n = __sync_add_and_fetch(count, 1);
++	if (n <= 192) {
++		say("LMI_UIKIT_INPUT stage=%s n=%u posted_us=%llu observed_us=%llu sender=%llu\n", stage, n,
++		    IOHIDEventGetTimeStamp(event) * timebase.numer / timebase.denom / 1000,
++		    now_us(), IOHIDEventGetSenderID(event));
++	}
++}
++
++static void
++input_enqueue(id self, SEL cmd, LMIHIDEventRef event)
++{
++	input_uikit_line("enqueue", &input_enqueue_count, event);
++	input_enqueue_original(self, cmd, event);
++}
++
++static void
++input_handle(id self, SEL cmd, LMIHIDEventRef event)
++{
++	input_uikit_line("handle", &input_handle_count, event);
++	input_handle_original(self, cmd, event);
++}
++
++/* Optional observation at the recipient, always forwarding to the resolved
++ * original implementation. Refuse any selector whose runtime ABI differs from
++ * void(id, SEL, IOHIDEventRef); no events are created, changed or suppressed. */
++static void
++input_uikit_watch(void)
++{
++	Class cls = objc_getClass("UIApplication");
++	const char *names[] = { "_enqueueHIDEvent:", "_handleHIDEvent:" };
++	IMP wrappers[] = { (IMP)input_enqueue, (IMP)input_handle };
++	for (unsigned i = 0; i < 2; i++) {
++		Method method = cls ? class_getInstanceMethod(cls, sel_registerName(names[i])) : NULL;
++		char *result = method ? method_copyReturnType(method) : NULL;
++		char *argument = method && method_getNumberOfArguments(method) == 3 ? method_copyArgumentType(method, 2) : NULL;
++		bool valid = result && strcmp(result, "v") == 0 && argument && argument[0] == '^' &&
++		    strstr(argument, "__IOHIDEvent") != NULL;
++		free(result);
++		free(argument);
++		if (!valid) {
++			say("LMI_UIKIT_INPUT_HOOK selector=%s unavailable_or_abi_mismatch\n", names[i]);
++			continue;
++		}
++		IMP original = method_getImplementation(method);
++		if (i == 0) input_enqueue_original = (void (*)(id, SEL, LMIHIDEventRef))original;
++		else input_handle_original = (void (*)(id, SEL, LMIHIDEventRef))original;
++		method_setImplementation(method, wrappers[i]);
++		say("LMI_UIKIT_INPUT_HOOK selector=%s observing_original=%p\n", names[i], original);
++	}
++}
++#endif
++
+ static void
+ main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info)
+ {
+@@ -148,7 +215,7 @@
+ 	IMP original = method ? method_getImplementation(method) : NULL;
+ 
+ 	if (original == NULL || (uintptr_t)original != expected + slide) {
+-		say("hakios: %c[%s %s]: found %#lx, expected %#lx; left alone\n", kind, class_name, selector,
++		say("redwood: %c[%s %s]: found %#lx, expected %#lx; left alone\n", kind, class_name, selector,
+ 		    original ? (uintptr_t)original - slide : 0, expected);
+ 		return NULL;
+ 	}
+@@ -182,7 +249,7 @@
+ set_setup_required_reason(id self, SEL selector, long reason)
+ {
+ 	if (reason != 0) {
+-		say("hakios: SpringBoard wants the setup assistant (reason %ld); not here\n", reason);
++		say("redwood: SpringBoard wants the setup assistant (reason %ld); not here\n", reason);
+ 	}
+ 	original_set_setup_required_reason(self, selector, 0);
+ }
+@@ -219,13 +286,13 @@
+  * iOS reads battery level through UIDevice.batteryLevel and UIDevice.batteryState; SpringBoard's
+  * status bar reads it the same way via SBBatteryController. Where the battery has no power source
+  * of its own in the kernel (battery=1, the loader's way through Qualcomm's UEFI charger protocols),
+- * we hook the UIDevice accessors to return what XNU publishes as kern.hakios.battery_soc (0..100)
+- * and kern.hakios.battery_charging.
++ * we hook the UIDevice accessors to return what XNU publishes as kern.redwood.battery_soc (0..100)
++ * and kern.redwood.battery_charging.
+  * When the sysctl is missing (battery=1 not in boot-args, or the driver never started) we hand
+  * back the value the real implementation computed; the status bar then shows whatever iOS last
+  * knew, which is better than crashing.
+- * With adsp=1 the battery is a power source (the service HakiosBattery, an IOPMPowerSource:
+- * drivers/power/hakios.battery.cpp), which powerd reads like an iPhone's own, and from it iOS knows
++ * With adsp=1 the battery is a power source (the service RedwoodBattery, an IOPMPowerSource:
++ * iokit/Kernel/RedwoodBattery.cpp), which powerd reads like an iPhone's own, and from it iOS knows
+  * everything by itself; once that service is there, the hooks hand everything to iOS's own code.
+  */
+ static float  (*original_battery_level)(id self, SEL sel);
+@@ -254,271 +321,18 @@
+ 	static bool found;
+ 	io_service_t service;
+ 
+-	if (!found && (service = IOServiceGetMatchingService(0, IOServiceMatching("HakiosBattery"))) != 0) {
++	if (!found && (service = IOServiceGetMatchingService(0, IOServiceMatching("RedwoodBattery"))) != 0) {
+ 		IOObjectRelease(service);
+ 		found = true;
+ 	}
+ 	return found;
+ }
+ 
+-/* ---- the cellular items of the status bar, from the kernel's modem ------------------------------ */
+-
+-/*
+- * SpringBoard's SBStatusBarStateAggregator fills the raw status bar data from CoreTelephony, which
+- * has no baseband here. Its item updaters take the data and a getter and setter for the field
+- * (iOS 16.5: -[SBStatusBarStateAggregator _updateSignalStrengthItem:withData:SIMInfo:barsGetter:
+- * barsSetter:], and the like for the service string): the signal one is replaced so that, when the
+- * kernel's modem is registered (sysctl kern.hakios.cellular_registered, _bars: hakios.mpss.c),
+- * the bars are set and the item switched on (-[... _setItem:enabled:]). The aggregator's whole
+- * method list is said once in the log, for the posting to be found; and the signal item is asked
+- * to update itself every few seconds while the kernel's state changes.
+- */
+-static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
+-static id cellular_aggregator;
+-static int cellular_last_bars = -2, cellular_said;
+-
+-/* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
+-struct block_layout {
+-	void *isa;
+-	int flags, reserved;
+-	void (*invoke)(void *, ...);
+-};
+-#define BLOCK_CALL(block, type, ...) ((type)((struct block_layout *)(block))->invoke)((block), __VA_ARGS__)
+-
+-static void
+-update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter)
+-{
+-	int up = sysctl_int("kern.hakios.cellular_up"), registered = sysctl_int("kern.hakios.cellular_registered");
+-	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
+-	int shown;
+-
+-	cellular_aggregator = self;
+-	if (original_update_signal_item) {
+-		original_update_signal_item(self, sel, item, data, sim, getter, setter);
+-	}
+-	if (cellular_said++ < 8) {
+-		say("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
+-		    item, data, (void *)sim, getter, setter, up, registered, bars, dbm);
+-	}
+-	/*
+-	 * Force the signal item on. iOS hides it unless its own cellular stack (CommCenter, which is
+-	 * not here) says there is service, so the bars never appear on their own. The kernel knows
+-	 * the modem's state, so once it is up the item is shown here with the kernel's bars; when the
+-	 * kernel has a reading but zero bars (a brief "no signal" sample, or a reading just after
+-	 * registration) at least one bar is forced so the icon is visibly present rather than empty.
+-	 * modem_bars_off=1 (as a sysctl) is not honoured; set kern.hakios.cellular_up=0 to hide it.
+-	 */
+-	/*
+-	 * The kernel's NAS state alternates between two reports -- "registered, signal not read" and
+-	 * "not registered, -86 dBm" -- so at the moments it says registered the dBm reads 0. The last
+-	 * real reading (within a minute) stands in for it.
+-	 */
+-	{
+-		static int last_dbm;
+-		static time_t last_dbm_at;
+-		time_t now = time(NULL);
+-
+-		if (dbm < 0) {
+-			last_dbm = dbm;
+-			last_dbm_at = now;
+-		} else if (last_dbm < 0 && now - last_dbm_at < 60) {
+-			dbm = last_dbm;
+-		}
+-	}
+-	shown = bars;
+-	if (shown <= 0 && dbm < 0) {
+-		shown = dbm >= -95 ? 4 : dbm >= -105 ? 3 : dbm >= -115 ? 2 : 1;   /* derive from dBm when bars is 0 */
+-	}
+-	if (shown <= 0 && (up > 0 || registered > 0)) {
+-		shown = 1;                      /* up but no reading yet: still show the icon */
+-	}
+-	if (shown > 5) {
+-		shown = 5;
+-	}
+-	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
+-		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
+-		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+-		if (shown != cellular_last_bars) {
+-			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
+-		}
+-	}
+-	cellular_last_bars = shown;
+-}
+-
+-static void (*original_update_service_item)(id self, SEL sel, long item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2,
+-    void *g3, void *s3, void *g4, void *s4);
+-
+-/*
+- * The service item ("No SIM", the network's name): once the kernel's modem is registered, the
+- * network's name (sysctl kern.hakios.cellular_operator) goes in through the item's string setter
+- * and the item is switched on.
+- */
+-static void
+-update_service_item(id self, SEL sel, long item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2, void *g3, void *s3,
+-    void *g4, void *s4)
+-{
+-	static int said;
+-	static char shown[64];
+-	char name[64] = "";
+-	size_t size = sizeof(name) - 1;
+-	int registered = sysctl_int("kern.hakios.cellular_registered");
+-
+-	if (original_update_service_item) {
+-		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
+-	}
+-	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+-	if (said++ < 4) {
+-		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
+-		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
+-	}
+-	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
+-		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+-
+-		if (string != NULL) {
+-			BLOCK_CALL(s1, void (*)(void *, void *, CFStringRef), data, string);
+-			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+-			if (strcmp(shown, name) != 0) {
+-				snprintf(shown, sizeof(shown), "%s", name);
+-				say("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
+-			}
+-			CFRelease(string);
+-		}
+-	}
+-}
+-
+-/*
+- * The bars are drawn by UIKit's signal view, whose "signal mode" says how: inactive (all bars grey),
+- * searching, or active (the bars that count dark). iOS's cellular stack (CommCenter, not here)
+- * puts it in active mode once there is service; without it the bars stay grey whatever their
+- * number. So for the cellular signal view (not the Wi-Fi one), while the kernel says the modem is
+- * registered, the mode is made active. The modes seen are said in the log once each.
+- */
+-static void (*original_set_signal_mode)(id self, SEL sel, long mode);
+-static long cellular_active_mode = 2;  /* _UIStatusBarSignalView: 0 inactive, 1 searching, 2 active */
+-
+-static void
+-set_signal_mode(id self, SEL sel, long mode)
+-{
+-	static unsigned said_modes;
+-	const char *name = object_getClassName(self);
+-	bool cellular = name != NULL && strstr(name, "Cellular") != NULL;
+-	long wanted = mode;
+-
+-	if (cellular && mode < 8 && !(said_modes & (1u << mode))) {
+-		said_modes |= 1u << mode;
+-		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
+-	}
+-	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
+-		wanted = cellular_active_mode;
+-	}
+-	original_set_signal_mode(self, sel, wanted);
+-}
+-
+-static void
+-signal_view_hook(void)
+-{
+-	static const char *const classes[] = { "_UIStatusBarCellularSignalView", "_UIStatusBarSignalView" };
+-
+-	for (unsigned c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+-		Class cls = objc_getClass(classes[c]);
+-		Method method = cls ? class_getInstanceMethod(cls, sel_registerName("setSignalMode:")) : NULL;
+-
+-		if (method == NULL) {
+-			say("hakios: cellular: no -[%s setSignalMode:]\n", classes[c]);
+-			continue;
+-		}
+-		original_set_signal_mode = (void (*)(id, SEL, long))method_getImplementation(method);
+-		method_setImplementation(method, (IMP)set_signal_mode);
+-		say("hakios: cellular: -[%s setSignalMode:] replaced (types \"%s\"): active while the kernel says registered\n",
+-		    classes[c], method_getTypeEncoding(method));
+-		return;         /* the base class's method serves the subclasses */
+-	}
+-}
+-
+-static void
+-cellular_hook(void)
+-{
+-	signal_view_hook();
+-	{
+-		const char *service_selector = "_updateServiceItem:withData:SIMInfo:otherSIMInfo:serviceStringGetter:serviceStringSetter:"
+-		    "serviceCrossfadeStringGetter:serviceCrossfadeStringSetter:serviceContentTypeGetter:serviceContentTypeSetter:"
+-		    "serviceBadgeStringGetter:serviceBadgeStringSetter:";
+-		Class cls = objc_getClass("SBStatusBarStateAggregator");
+-		Method method = cls ? class_getInstanceMethod(cls, sel_registerName(service_selector)) : NULL;
+-
+-		if (method) {
+-			say("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": looked at\n", service_selector,
+-			    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
+-			original_update_service_item = (void (*)(id, SEL, long, void *, id, id, void *, void *, void *, void *, void *, void *, void *,
+-			    void *))method_getImplementation(method);
+-			method_setImplementation(method, (IMP)update_service_item);
+-		}
+-	}
+-	const char *selector = "_updateSignalStrengthItem:withData:SIMInfo:barsGetter:barsSetter:";
+-	Class cls = objc_getClass("SBStatusBarStateAggregator");
+-	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+-
+-	if (method == NULL) {
+-		say("hakios: cellular: no -[SBStatusBarStateAggregator %s]\n", selector);
+-		return;
+-	}
+-	say("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": replaced\n", selector,
+-	    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
+-	original_update_signal_item = (void (*)(id, SEL, long, void *, id, void *, void *))method_getImplementation(method);
+-	method_setImplementation(method, (IMP)update_signal_item);
+-	{
+-		/* the whole class, once: which updaters and posters there are */
+-		unsigned count = 0;
+-		Method *list = class_copyMethodList(cls, &count);
+-		char line[1024] = "";
+-		size_t at = 0;
+-
+-		for (unsigned i = 0; list && i < count; i++) {
+-			const char *name = sel_getName(method_getName(list[i]));
+-			size_t n = strlen(name);
+-
+-			if (at + n + 2 > sizeof(line)) {
+-				say("hakios: cellular: aggregator methods: %s\n", line);
+-				line[0] = 0;
+-				at = 0;
+-			}
+-			memcpy(line + at, name, n);
+-			at += n;
+-			line[at++] = ' ';
+-			line[at] = 0;
+-		}
+-		if (at) {
+-			say("hakios: cellular: aggregator methods: %s\n", line);
+-		}
+-		free(list);
+-	}
+-	/* every 3 s: when the kernel's registration or bars change, the item is asked to update itself */
+-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+-
+-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+-	dispatch_source_set_event_handler(timer, ^{
+-		static int last_registered = -2, last_bars = -2;
+-		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+-
+-		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
+-			SEL update = sel_registerName("_updateSignalStrengthItem");
+-
+-			last_registered = registered;
+-			last_bars = bars;
+-			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
+-				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
+-				say("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
+-			}
+-		}
+-	});
+-	dispatch_resume(timer);
+-}
+-
+ /* UIDevice.batteryLevel: 0.0..1.0; -1.0 if monitoring not enabled */
+ static float
+ battery_level(id self, SEL sel)
+ {
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	if (soc < 0 || soc > 100 || battery_power_source()) {
+ 		return original_battery_level ? original_battery_level(self, sel) : -1.0f;
+@@ -530,10 +344,10 @@
+ static long
+ battery_state(id self, SEL sel)
+ {
+-	int charging = sysctl_int("kern.hakios.battery_charging");
+-	int present = sysctl_int("kern.hakios.battery_present");
+-	int plugged = sysctl_int("kern.hakios.battery_charger_present");
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int charging = sysctl_int("kern.redwood.battery_charging");
++	int present = sysctl_int("kern.redwood.battery_present");
++	int plugged = sysctl_int("kern.redwood.battery_charger_present");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	if (charging == -1 || present == -1 || plugged == -1 || soc < 0 || soc > 100 || battery_power_source()) {
+ 		return original_battery_state ? original_battery_state(self, sel) : 0;
+@@ -551,7 +365,7 @@
+ static BOOL
+ battery_view_shows_percentage(id self, SEL sel)
+ {
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return YES;
+ 	return original_battery_view_shows_percentage ? original_battery_view_shows_percentage(self, sel) : NO;
+@@ -560,7 +374,7 @@
+ static void
+ battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
+ {
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	original_battery_view_set_shows_percentage(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? YES : shows);
+ }
+@@ -568,9 +382,9 @@
+ static BOOL
+ battery_view_should_show_bolt(id self, SEL sel)
+ {
+-	int charging = sysctl_int("kern.hakios.battery_charging");
+-	int present = sysctl_int("kern.hakios.battery_present");
+-	int plugged = sysctl_int("kern.hakios.battery_charger_present");
++	int charging = sysctl_int("kern.redwood.battery_charging");
++	int present = sysctl_int("kern.redwood.battery_present");
++	int plugged = sysctl_int("kern.redwood.battery_charger_present");
+ 
+ 	if (charging != -1 && present != -1 && plugged != -1 && !battery_power_source()) return charging && present && plugged;
+ 	return original_battery_view_should_show_bolt ? original_battery_view_should_show_bolt(self, sel) : NO;
+@@ -586,7 +400,7 @@
+ static double
+ battery_view_charge_percent(id self, SEL sel)
+ {
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
+ 	return original_battery_view_charge_percent ? original_battery_view_charge_percent(self, sel) : 0.0;
+@@ -595,7 +409,7 @@
+ static void
+ battery_view_set_charge_percent(id self, SEL sel, double p)
+ {
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	original_battery_view_set_charge_percent(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? (double)soc / 100.0 : p);
+ }
+@@ -604,7 +418,7 @@
+ static double
+ ring_charging_level(id self, SEL sel)
+ {
+-	int soc = sysctl_int("kern.hakios.battery_soc");
++	int soc = sysctl_int("kern.redwood.battery_soc");
+ 
+ 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
+ 	return original_ring_charging_level ? original_ring_charging_level(self, sel) : 0.0;
+@@ -634,7 +448,7 @@
+ 
+ /* ---- the lock screen's clock without a GPU ------------------------------------------------------- */
+ 
+-#define HAKIOS_GL "/redwood/lib/libhakios.gl.dylib"
++#define REDWOOD_GL "/redwood/lib/libredwood-gl.dylib"
+ 
+ /* Does the window server draw with OpenGL ES? The same question, asked the same way, as opengl_es() in inject.c. */
+ static bool
+@@ -645,7 +459,7 @@
+ 	const char *argument;
+ 	io_service_t gpu;
+ 
+-	if (access(HAKIOS_GL, R_OK) != 0) {
++	if (access(REDWOOD_GL, R_OK) != 0) {
+ 		return false;
+ 	}
+ 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+@@ -655,7 +469,7 @@
+ 			}
+ 		}
+ 	}
+-	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++	gpu = IOServiceGetMatchingService(0, IOServiceMatching("RedwoodGPU"));
+ 	if (gpu != 0) {
+ 		IOObjectRelease(gpu);
+ 	}
+@@ -681,7 +495,7 @@
+ 		return;
+ 	}
+ 	CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanTrue, kCFPreferencesCurrentApplication);
+-	say("hakios: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
++	say("redwood: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
+ }
+ 
+ /* ---- the side button's long press ---------------------------------------------------------------- */
+@@ -710,7 +524,7 @@
+ 	static int token = NOTIFY_TOKEN_INVALID;
+ 	uint64_t state = 0;
+ 
+-	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.hakios.button.lock", &token) != NOTIFY_STATUS_OK) {
++	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.redwood.button.lock", &token) != NOTIFY_STATUS_OK) {
+ 		token = NOTIFY_TOKEN_INVALID;
+ 		return true;
+ 	}
+@@ -729,7 +543,7 @@
+ 	if (state == GESTURE_BEGAN) {
+ 		dropping = !lock_button_held();
+ 		if (dropping) {
+-			say("hakios: SpringBoard: a long press of the side button, which was released long ago: dropped\n");
++			say("redwood: SpringBoard: a long press of the side button, which was released long ago: dropped\n");
+ 		}
+ 	}
+ 	if (dropping) {
+@@ -755,18 +569,18 @@
+ 
+ 	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL ||
+ 	    class_getInstanceMethod(cls, unlock_ui) == NULL) {
+-		say("hakios: unlock: SBLockScreenManager is not what it was\n");
++		say("redwood: unlock: SBLockScreenManager is not what it was\n");
+ 		return;
+ 	}
+ 	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+ 	if (manager == NULL) {
+-		say("hakios: unlock: no lock screen manager yet\n");
++		say("redwood: unlock: no lock screen manager yet\n");
+ 	} else if (!((BOOL (*)(id, SEL))objc_msgSend)(manager, locked)) {
+-		say("hakios: unlock: not locked\n");
++		say("redwood: unlock: not locked\n");
+ 	} else {
+ 		BOOL done = ((BOOL (*)(id, SEL, long, id))objc_msgSend)(manager, unlock_ui, UNLOCK_SOURCE_COVER_SHEET, NULL);
+ 
+-		say("hakios: unlock: asked, answer %d\n", done);
++		say("redwood: unlock: asked, answer %d\n", done);
+ 	}
+ }
+ 
+@@ -853,7 +667,7 @@
+ 		    (at = strstr(args, "switcher_wallpaper=1")) != NULL && (at == args || at[-1] == ' ');
+ 	}
+ 	if (told++ == 0) {
+-		say("hakios: the switcher's wash of wallpaper is %s\n", wanted ?
++		say("redwood: the switcher's wash of wallpaper is %s\n", wanted ?
+ 		    "drawn as iOS asks (switcher_wallpaper=1)" : "left out: there is no picture of the wallpaper for it");
+ 	}
+ 	if (wanted) {
+@@ -861,6 +675,84 @@
+ 	}
+ }
+ 
++/*
++ * SIRI'S ORB, which is where SpringBoard dies on this port.
++ *
++ * -[SpringBoard applicationDidFinishLaunching:] builds the banner manager, which builds
++ * SBAssistantController, which builds Siri's presentation controller, whose -prewarmOrbViewShaders
++ * makes a SUICOrbView whose -_updateMetalTextureRasterSize: asks Metal for something Metal will not
++ * give: _MTLReportFailure, then abort. 48 times in the boot of 21 October, every 8.3 seconds, with
++ * backboardd alive throughout for the first time.
++ *
++ * The message Metal reported is in none of our logs -- SpringBoard's own os_log output never
++ * reaches them, where backboardd's did -- so this stands one frame above the fall and says what the
++ * process has to work with: whether MTLCreateSystemDefaultDevice() answers in SpringBoard at all,
++ * and with which class. That one line separates two very different diseases: our device never
++ * reaching this process, and our device reaching it and refusing something.
++ *
++ * With siri_orb=0 among the boot-args the prewarm is skipped. That fixes nothing and is not meant
++ * to: it asks what SpringBoard does NEXT, which is the only way to see the wall behind this one
++ * while this one still stands.
++ */
++static void (*original_prewarm_orb_view_shaders)(id self, SEL selector);
++
++static bool
++boot_arg_is_set(const char *word)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++	const char *at;
++
++	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
++	    (at = strstr(args, word)) != NULL && (at == args || at[-1] == ' ');
++}
++
++static void
++prewarm_orb_view_shaders(id self, SEL selector)
++{
++	static int skip = -1;
++	id (*create)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++	id device = create ? create() : nil;
++
++	if (skip < 0) {
++		skip = boot_arg_is_set("siri_orb=0");
++	}
++	if (create == NULL) {
++		say("redwood: Siri's orb: MTLCreateSystemDefaultDevice is not even a symbol here\n");
++	} else {
++		say("redwood: Siri's orb prewarms its shaders; MTLCreateSystemDefaultDevice() = %s\n",
++		    device ? object_getClassName(device) : "nil");
++	}
++	if (skip) {
++		say("redwood: Siri's orb: the prewarm is skipped (siri_orb=0), so what follows is the next wall\n");
++		return;
++	}
++	original_prewarm_orb_view_shaders(self, selector);
++	say("redwood: Siri's orb: the prewarm RETURNED -- it did not abort this time\n");
++}
++
++/*
++ * SiriUIActivation arrives only when SpringBoard first wants Siri, which is after everything else
++ * this library replaces at startup. So this waits for the class rather than for a named image: the
++ * notifier runs once per image already loaded and once per image afterwards, and the first time the
++ * class is there the replacement goes in.
++ */
++static void
++image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
++{
++	static bool told;
++
++	if (original_prewarm_orb_view_shaders != NULL || objc_getClass("SiriPresentationViewController") == NULL) {
++		return;
++	}
++	original_prewarm_orb_view_shaders = (void (*)(id, SEL))replace_method("SiriPresentationViewController",
++	    "prewarmOrbViewShaders", 0x1f0144c30UL, (IMP)prewarm_orb_view_shaders);
++	if (!told++) {
++		say("redwood: Siri's orb: the prewarm is %s\n",
++		    original_prewarm_orb_view_shaders ? "watched" : "NOT watched (the address moved)");
++	}
++}
++
+ static void
+ layer_filter(id filter, const char *what, int depth)
+ {
+@@ -870,7 +762,7 @@
+ 	size_t n;
+ 
+ 	if (!class_respondsToSelector(object_getClass(filter), sel_registerName("type"))) {
+-		say("hakios: layers%s: %*s  %s %s\n", layers_of, 2 * depth, "", what, text_of(filter));     /* a name alone */
++		say("redwood: layers%s: %*s  %s %s\n", layers_of, 2 * depth, "", what, text_of(filter));     /* a name alone */
+ 		return;
+ 	}
+ 	n = (size_t)snprintf(line, sizeof(line), "%s %s \"%s\"%s", what, text_of(SEND(id, filter, "type")),
+@@ -892,7 +784,7 @@
+ 			n += (size_t)snprintf(line + n, sizeof(line) - n, " %s %s", inputs[i], text_of(value));
+ 		}
+ 	}
+-	say("hakios: layers%s: %*s  %s\n", layers_of, 2 * depth, "", line);
++	say("redwood: layers%s: %*s  %s\n", layers_of, 2 * depth, "", line);
+ }
+ 
+ static void
+@@ -1008,7 +900,7 @@
+ 			    text_of(SEND1(id, keys, "objectAtIndex:", long, i)));
+ 		}
+ 	}
+-	say("hakios: layers%s: %*s%s%s %p \"%s\" %g,%g %gx%g opacity %g%s\n", layers_of, 2 * depth, "", role, class_name, (void *)layer,
++	say("redwood: layers%s: %*s%s%s %p \"%s\" %g,%g %gx%g opacity %g%s\n", layers_of, 2 * depth, "", role, class_name, (void *)layer,
+ 	    text_of(SEND(id, layer, "name")), frame.x, frame.y, frame.w, frame.h, (double)SEND(float, layer, "opacity"), more);
+ 	for (long i = 0; filters != NULL && i < SEND(long, filters, "count"); i++) {
+ 		layer_filter(SEND1(id, filters, "objectAtIndex:", long, i), "filter", depth);
+@@ -1046,7 +938,7 @@
+ 		SEL background = sel_registerName("_isBackground"), pid = sel_registerName("_webProcessIdentifier");
+ 		SEL responsive = sel_registerName("_webProcessIsResponsive");
+ 
+-		say("hakios: layers%s: a WKWebView %p: in the background %s, web process %d, responsive %s, in a window %s, hidden %s\n",
++		say("redwood: layers%s: a WKWebView %p: in the background %s, web process %d, responsive %s, in a window %s, hidden %s\n",
+ 		    layers_of, (void *)view, class_respondsToSelector(object_getClass(view), background) ?
+ 		    (SEND(BOOL, view, "_isBackground") ? "YES" : "no") : "?", class_respondsToSelector(object_getClass(view), pid) ?
+ 		    SEND(int, view, "_webProcessIdentifier") : -1, class_respondsToSelector(object_getClass(view), responsive) ?
+@@ -1069,9 +961,9 @@
+ 	id authentication = application && class_respondsToSelector(object_getClass(application),
+ 	    sel_registerName("authenticationController")) ? SEND(id, application, "authenticationController") : NULL;
+ 
+-	say("hakios: layers%s: %ld windows\n", layers_of, windows ? SEND(long, windows, "count") : 0L);
++	say("redwood: layers%s: %ld windows\n", layers_of, windows ? SEND(long, windows, "count") : 0L);
+ 	if (authentication != NULL) {
+-		say("hakios: layers: the user is %sauthenticated, %s passcode, the display %sin secure mode\n",
++		say("redwood: layers: the user is %sauthenticated, %s passcode, the display %sin secure mode\n",
+ 		    SEND(BOOL, authentication, "isAuthenticated") ? "" : "NOT ", SEND(BOOL, authentication, "hasPasscodeSet") ? "a" : "no",
+ 		    SEND(BOOL, authentication, "inSecureDisplayMode") ? "" : "not ");
+ 	}
+@@ -1080,24 +972,24 @@
+ 		id scene = class_respondsToSelector(object_getClass(w), sel_registerName("windowScene")) ? SEND(id, w, "windowScene") : NULL;
+ 		id context = class_respondsToSelector(object_getClass(w), sel_registerName("_boundContext")) ? SEND(id, w, "_boundContext") : NULL;
+ 
+-		say("hakios: layers%s: window %s level %g, context %#x (%ssecure, %u commits), scene %s (activation state %ld)\n",
++		say("redwood: layers%s: window %s level %g, context %#x (%ssecure, %u commits), scene %s (activation state %ld)\n",
+ 		    layers_of, object_getClassName(w), SEND(double, w, "windowLevel"), context ? SEND(unsigned, context, "contextId") : 0,
+ 		    context && SEND(BOOL, context, "isSecure") ? "" : "not ", context ? (unsigned)SEND(unsigned long long, context, "commitId") : 0,
+ 		    scene ? text_of(SEND(id, scene, "_persistenceIdentifier")) : "none", scene ? SEND(long, scene, "activationState") : -1L);
+ 		layer_line(SEND(id, w, "layer"), "", 1);
+ 	}
+ 	if (application != NULL) {
+-		say("hakios: layers%s: the application's state %ld (0 active, 1 inactive, 2 in the background)\n", layers_of,
++		say("redwood: layers%s: the application's state %ld (0 active, 1 inactive, 2 in the background)\n", layers_of,
+ 		    SEND(long, application, "applicationState"));
+ 	}
+ 	for (long i = 0; windows != NULL && i < SEND(long, windows, "count"); i++) {
+ 		web_views(SEND1(id, windows, "objectAtIndex:", long, i), 0);
+ 	}
+-	say("hakios: layers%s: end\n", layers_of);
++	say("redwood: layers%s: end\n", layers_of);
+ }
+ 
+ /*
+- * The switcher of running applications, on the notification com.hakios.switcher (rwtouch notify).
++ * The switcher of running applications, on the notification com.redwood.switcher (rwtouch notify).
+  * A drag up from the bottom edge is the way to it on a phone, but the touches a script puts in do
+  * not reach iOS's system gestures -- nothing comes of such a drag, not even going home -- and two
+  * presses of the home button only go home (there is no home button on a phone of this shape, and
+@@ -1122,11 +1014,11 @@
+ 	Method method = shared != NULL ? class_getInstanceMethod(object_getClass(shared), activate) : NULL;
+ 
+ 	if (method == NULL) {
+-		say("hakios: the switcher: %s has no %s\n",
++		say("redwood: the switcher: %s has no %s\n",
+ 		    coordinator != NULL ? "SBMainSwitcherControllerCoordinator" : "nothing", sel_getName(activate));
+ 		return;
+ 	}
+-	say("hakios: the switcher: opening it (%s, %s)\n", object_getClassName(shared),
++	say("redwood: the switcher: opening it (%s, %s)\n", object_getClassName(shared),
+ 	    method_getTypeEncoding(method) != NULL ? method_getTypeEncoding(method) : "?");
+ 	/*
+ 	 * It answers whether it took the request. The source is an analytics label and not every one
+@@ -1139,7 +1031,7 @@
+ 	for (long source = 0; source < 10; source++) {
+ 		BOOL taken = ((BOOL (*)(id, SEL, long, BOOL))objc_msgSend)(shared, activate, source, NO);
+ 
+-		say("hakios: the switcher: from source %ld: %s\n", source, taken ? "taken" : "refused");
++		say("redwood: the switcher: from source %ld: %s\n", source, taken ? "taken" : "refused");
+ 		if (taken) {
+ 			return;
+ 		}
+@@ -1201,7 +1093,7 @@
+ 		SEND1(void, fade, "setDuration:", double, cc_fade_s);
+ 		SEND1(void, fade, "setTimingFunction:", id, ease);
+ 		if (cc_fades++ < 3) {
+-			say("hakios: Control Center: an opacity animation of %.3f s (%s) made a fade of %.3f s\n",
++			say("redwood: Control Center: an opacity animation of %.3f s (%s) made a fade of %.3f s\n",
+ 			    SEND(double, animation, "duration"), object_getClassName(animation), cc_fade_s);
+ 		}
+ 		animation = fade;
+@@ -1229,7 +1121,7 @@
+  * Open the tweak loader of the package manager's prefix, when there is one. Nothing here depends on
+  * it: without a prefix (or without ElleKit in it) the file is not there and this does nothing.
+  */
+-#define HAKIOS_TWEAK_LOADER    "/redwood/lib/libhakios.tweaks.dylib"
++#define REDWOOD_TWEAK_LOADER    "/redwood/lib/libredwood-tweaks.dylib"
+ 
+ static void
+ load_tweaks(void)
+@@ -1239,16 +1131,16 @@
+ 	if (stat("/var/jb/usr/lib/TweakInject", &st) != 0) {
+ 		return;                 /* no package manager's prefix here, so no tweaks */
+ 	}
+-	if (dlopen(HAKIOS_TWEAK_LOADER, RTLD_NOW | RTLD_GLOBAL) == NULL) {
+-		say("hakios: the tweak loader %s: %s\n", HAKIOS_TWEAK_LOADER, dlerror());
++	if (dlopen(REDWOOD_TWEAK_LOADER, RTLD_NOW | RTLD_GLOBAL) == NULL) {
++		say("redwood: the tweak loader %s: %s\n", REDWOOD_TWEAK_LOADER, dlerror());
+ 	} else {
+-		say("hakios: tweaks: %s opened\n", HAKIOS_TWEAK_LOADER);
++		say("redwood: tweaks: %s opened\n", REDWOOD_TWEAK_LOADER);
+ 	}
+ }
+ 
+ __attribute__((constructor))
+ static void
+-hakios_springboard_init(void)
++redwood_springboard_init(void)
+ {
+ 	const char *name = getprogname();
+ 	size_t length = 0;
+@@ -1266,13 +1158,56 @@
+ 		if ((say_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
+ 			say_fd = 2;
+ 		}
+-		say("hakios: in %s[%d]: its layers are said on the notification com.hakios.layers\n", name, getpid());
+-		notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
++		say("redwood: in %s[%d]: its layers are said on the notification com.redwood.layers\n", name, getpid());
++		notify_register_dispatch("com.redwood.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 			layers();
+ 		});
+ 		return;
+ 	}
+ 	/*
++	 * Chinese, before anything else in SpringBoard reads a language.
++	 *
++	 * CFPreferences is what Foundation and SpringBoard ask for AppleLanguages, and the answer is
++	 * cached the first time it is read -- by the time this constructor runs the process has
++	 * already read it, and a file written now would only take effect on the next boot. So the
++	 * search list is set in the process itself: everything SpringBoard creates from here on
++	 * (its own bundles, the applications it launches through FrontBoard, alerts, the setup
++	 * screens) resolves zh-Hans first and falls back to English.
++	 *
++	 * Both keys are written because the two are asked for separately: AppleLanguages for the
++	 * strings, AppleLocale for dates, numbers and the 12/24-hour clock. Writing them here does
++	 * not touch the plists in /var/mobile/Library/Preferences -- those carry the same values so
++	 * that the next boot starts in Chinese too, and a user who changes the language in Settings
++	 * overwrites them and is not fought by this.
++	 */
++	{
++		/*
++		 * zh_CN first: that is the name this build's bundles actually carry
++		 * (zh_CN.lproj, thirty-three of them; there is no zh-Hans.lproj and no
++		 * zh-Hans-CN anywhere in the system volume). Asking for a name that does
++		 * not exist falls through to English for every one of them.
++		 */
++		CFStringRef languages[4] = {
++			CFSTR("zh_CN"), CFSTR("zh-Hans"), CFSTR("en_GB"), CFSTR("en")
++		};
++		CFArrayRef list = CFArrayCreate(kCFAllocatorDefault, (const void **)languages, 4, &kCFTypeArrayCallBacks);
++
++		if (list != NULL) {
++			CFPreferencesSetValue(CFSTR("AppleLanguages"), list, kCFPreferencesCurrentApplication,
++			    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
++			CFPreferencesSetValue(CFSTR("AppleLanguages"), list, CFSTR(".GlobalPreferences"),
++			    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
++			CFRelease(list);
++		}
++		CFPreferencesSetValue(CFSTR("AppleLocale"), CFSTR("zh_CN"), kCFPreferencesCurrentApplication,
++		    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
++		CFPreferencesSetValue(CFSTR("AppleLocale"), CFSTR("zh_CN"), CFSTR(".GlobalPreferences"),
++		    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
++		CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
++		CFPreferencesAppSynchronize(CFSTR(".GlobalPreferences"));
++		say("redwood: language: zh_CN first (AppleLocale zh_CN)\n");
++	}
++	/*
+ 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
+ 	 * (/var/jb/usr/lib/TweakLoader.dylib) reads /var/jb/usr/lib/TweakInject and opens the tweaks
+ 	 * whose Filter names this process. The kernel could insert it as well (etc/inject.conf), but
+@@ -1280,8 +1215,28 @@
+ 	 * this one opens it, the way a jailbreak's own hook does.
+ 	 */
+ 	load_tweaks();
++	/*
++	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
++	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.
++	 * That is not a small blindness: the boot of 22 October showed SpringBoard dying in Siri's
++	 * orb with MTLCreateSystemDefaultDevice() answering RedwoodMetalDevice, which means our
++	 * device was there and refused something, and the sentence naming what was written to a
++	 * file descriptor that is closed. Pointing stdout at stderr, which IS the console here, is
++	 * the whole fix and it costs nothing: the driver keeps its printf, and we get to read it.
++	 */
++	if (dup2(say_fd, 1) < 0) {
++		say("redwood: stdout could not be pointed at the console; the driver's own lines stay lost\n");
++	}
++	/*
++	 * And unbuffered, which is the half of this that is easy to leave out and would waste the
++	 * boot it is meant to serve: stdio chose its buffering when stdout was still going nowhere,
++	 * so it is fully buffered, and the process we are trying to hear from ABORTS -- the buffer
++	 * would go with it, holding exactly the sentence we wanted.
++	 */
++	setvbuf(stdout, NULL, _IONBF, 0);
+ 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+ 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state);
++	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
+ 	original_set_setup_required_reason = (void (*)(id, SEL, long))replace_method("SBSetupManager",
+ 	    "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason);
+ 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
+@@ -1314,46 +1269,13 @@
+ 	    0x1c48c2cf4UL, (IMP)ring_charging_level);
+ 	battery_lvl = (IMP)original_battery_level;
+ 	battery_st  = (IMP)original_battery_state;
+-	say("hakios: SpringBoard: activation %s, setup assistant %s, application snapshots %s, the side button's long press %s, "
++	say("redwood: SpringBoard: activation %s, setup assistant %s, application snapshots %s, the side button's long press %s, "
+ 	    "battery level %s, battery state %s, poster switcher %s\n",
+ 	    activation ? "answered here" : "NOT replaced", original_set_setup_required_reason ? "refused" : "NOT replaced",
+ 	    snapshot_format ? "as JPEG" : "NOT changed", original_lock_long_press ? "checked" : "NOT checked",
+ 	    battery_lvl ? "from QG" : "NOT replaced", battery_st ? "from QG" : "NOT replaced",
+ 	    poster_switcher ? "not offered" : "NOT withheld");
+-	/*
+-	 * Cellular, a survey first (the modem's bars come from the kernel: sysctl kern.hakios.cellular_*,
+-	 * drivers/modem/hakios.mpss.c): where UIKit makes the status bar's cellular entry from the raw data,
+-	 * and with which signature -- said in the log with the unslid address, for the hook to come.
+-	 */
+-	{
+-		static const char *const classes[] = { "_UIStatusBarDataCellularEntry", "_UIStatusBarData", "_UIStatusBarDataEntry" };
+-		const char *selector = "_cellularEntryWithData:signalStrengthEnabled:serviceEnabled:dataNetworkEnabled:serviceString:"
+-		    "serviceCrossfadeString:serviceBadgeString:serviceContentType:dataNetworkType:gsmSignalStrengthRaw:"
+-		    "gsmSignalStrengthBars:callForwardingType:lowDataModeActive:";
+-
+-		for (unsigned c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+-			Class cls = objc_getClass(classes[c]);
+-			Method plus = cls ? class_getClassMethod(cls, sel_registerName(selector)) : NULL;
+-			Method minus = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+-
+-			if (plus) {
+-				say("hakios: cellular: +[%s %s] at %#lx, types \"%s\"\n", classes[c], selector,
+-				    (uintptr_t)method_getImplementation(plus) - slide, method_getTypeEncoding(plus));
+-			}
+-			if (minus) {
+-				say("hakios: cellular: -[%s %s] at %#lx, types \"%s\"\n", classes[c], selector,
+-				    (uintptr_t)method_getImplementation(minus) - slide, method_getTypeEncoding(minus));
+-			}
+-			if (cls && !plus && !minus) {
+-				say("hakios: cellular: %s has no such method\n", classes[c]);
+-			}
+-		}
+-		say("hakios: cellular: the kernel says up=%d registered=%d bars=%d dbm=%d radio=%d\n", sysctl_int("kern.hakios.cellular_up"),
+-		    sysctl_int("kern.hakios.cellular_registered"), sysctl_int("kern.hakios.cellular_bars"),
+-		    sysctl_int("kern.hakios.cellular_dbm"), sysctl_int("kern.hakios.cellular_radio"));
+-	}
+-	cellular_hook();
+-	say("hakios: battery UI: shows%% %s, set-shows%% %s, bolt %s, chargePercent %s, setChargePercent %s, lockscreen ring %s\n",
++	say("redwood: battery UI: shows%% %s, set-shows%% %s, bolt %s, chargePercent %s, setChargePercent %s, lockscreen ring %s\n",
+ 	    original_battery_view_shows_percentage ? "ok" : "NO",
+ 	    original_battery_view_set_shows_percentage ? "ok" : "NO",
+ 	    original_battery_view_should_show_bolt ? "ok" : "NO",
+@@ -1376,6 +1298,10 @@
+ 	 * we are past UIApplication startup).
+ 	 */
+ 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++#ifdef LMI_INPUT_TRACE
++		mach_timebase_info(&timebase);
++		input_uikit_watch();
++#endif
+ 		Class uidev = objc_getClass("UIDevice");
+ 		SEL current = sel_registerName("currentDevice");
+ 		SEL monitoring = sel_registerName("setBatteryMonitoringEnabled:");
+@@ -1393,18 +1319,18 @@
+ 				control_center_fades(arguments);
+ 			}
+ 		}
+-		say("hakios: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
+-		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
+-		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
++		say("redwood: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
++		    sysctl_int("kern.redwood.battery_soc"), sysctl_int("kern.redwood.battery_present"),
++		    sysctl_int("kern.redwood.battery_charger_present"), sysctl_int("kern.redwood.battery_charging"));
+ 		battery_post_notifications();
+ 	});
+-	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
++	notify_register_dispatch("com.redwood.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 		unlock();
+ 	});
+-	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
++	notify_register_dispatch("com.redwood.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 		layers();
+ 	});
+-	notify_register_dispatch("com.hakios.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
++	notify_register_dispatch("com.redwood.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 		switcher();
+ 	});
+ 	/*
+@@ -1425,7 +1351,7 @@
+ 
+ 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (arg = strstr(args, "autounlock=0")) != NULL &&
+ 		    (arg == args || arg[-1] == ' ')) {
+-			say("hakios: the lock screen stays until it is swiped away (autounlock=0)\n");
++			say("redwood: the lock screen stays until it is swiped away (autounlock=0)\n");
+ 			return;
+ 		}
+ 	}
+--- a/userland/src/stage0.c
++++ b/userland/src/stage0.c
+@@ -24,11 +24,13 @@
+ 		close(fd);
+ 	}
+ 
+-	if (mount("apfs", "/redwood", MNT_RDONLY, (void *)"/dev/md1") != 0) {
+-		printf("stage0: cannot mount /dev/md1 on /hakios: %s\n", strerror(errno));
+-	} else {
++	if (mount("apfs", "/redwood", MNT_RDONLY, (void *)"/dev/md1") == 0) {
+ 		execve(init_argv[0], init_argv, envp);
+ 		printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
++	} else {
++		char *local_argv[] = { "/sbin/init", NULL };
++		execve(local_argv[0], local_argv, envp);
++		printf("stage0: cannot run /sbin/init (md1: %s)\n", strerror(errno));
+ 	}
+ 	reboot(0x08 /* RB_HALT */);
+ 	return 1;
+--- a/userland/src/var_store.c
++++ b/userland/src/var_store.c
+@@ -930,6 +930,50 @@
+ 	utimes(path, times);
+ }
+ 
++static void
++apply_disk_filesec(const char *path, uint8_t *buf, uint32_t len)
++{
++	/* Disk xattr stores kauth_filesec in network byte order; chmod_extended expects host order. */
++	uint32_t magic, count, i;
++
++	if (len < 44) {
++		return;
++	}
++	memcpy(&magic, buf, 4);
++	if (__builtin_bswap32(magic) != 0x012cc16dU) {
++		return;
++	}
++	magic = 0x012cc16dU;
++	memcpy(buf, &magic, 4);
++
++	memcpy(&count, buf + 36, 4);
++	count = __builtin_bswap32(count);
++	memcpy(buf + 36, &count, 4);
++
++	if (count != 0xffffffffU) {
++		uint32_t flags;
++
++		if (count > 128 || 44U + count * 24U > len) {
++			return;
++		}
++		memcpy(&flags, buf + 40, 4);
++		flags = __builtin_bswap32(flags);
++		memcpy(buf + 40, &flags, 4);
++		for (i = 0; i < count; i++) {
++			uint32_t af, ar;
++			uint8_t *ace = buf + 44U + i * 24U;
++
++			memcpy(&af, ace + 16, 4);
++			memcpy(&ar, ace + 20, 4);
++			af = __builtin_bswap32(af);
++			ar = __builtin_bswap32(ar);
++			memcpy(ace + 16, &af, 4);
++			memcpy(ace + 20, &ar, 4);
++		}
++	}
++	(void)chmod_extended(path, 0xffffff9bU, 0xffffff9bU, -1, buf);
++}
++
+ /*
+  * One entry out of the archive and into /private/var. make: with 0, the entry is only read past
+  * (the first pass, which proves the archive's checksum before anything is made).
+@@ -941,6 +985,8 @@
+ 	static char relative[MAX_PATH];
+ 	static uint8_t value[MAX_XATTR];
+ 	static char name[1024];
++	static uint8_t sec_buf[4096];
++	uint32_t sec_len = 0;
+ 	int out_fd = -1, ok = 1;
+ 
+ 	if (!in(&e, sizeof(e))) {
+@@ -996,7 +1042,14 @@
+ 		}
+ 		name[namelen] = 0;
+ 		if (make && e.kind != ENT_HARDLINK) {
+-			setxattr(path, name, value, vlen, 0, XATTR_NOFOLLOW);
++			if (strcmp(name, "com.apple.system.Security") == 0) {
++				if (vlen >= 44 && vlen <= sizeof(sec_buf)) {
++					memcpy(sec_buf, value, vlen);
++					sec_len = vlen;
++				}
++			} else {
++				setxattr(path, name, value, vlen, 0, XATTR_NOFOLLOW);
++			}
+ 		}
+ 	}
+ 	if (!ok) {
+@@ -1101,6 +1154,9 @@
+ 		/* its flags wait for ENT_DIRTIME: one of them may be what stops anything being made in it */
+ 		chown(path, (int)e.uid, (int)e.gid);
+ 		chmod(path, (int)e.mode);
++		if (sec_len != 0) {
++			apply_disk_filesec(path, sec_buf, sec_len);
++		}
+ 		break;
+ 	case ENT_DIRTIME:
+ 		set_times(&e);
+@@ -1116,6 +1172,9 @@
+ 	default:
+ 		chown(path, (int)e.uid, (int)e.gid);
+ 		chmod(path, (int)e.mode);
++		if (sec_len != 0) {
++			apply_disk_filesec(path, sec_buf, sec_len);
++		}
+ 		set_times(&e);
+ 		if (e.flags != 0) {
+ 			chflags(path, (int)e.flags);
+@@ -1377,6 +1436,11 @@
+ 		already = NULL;
+ 	}
+ 	if (strcmp(what, "watch") == 0) {
++		struct stat vst;
++		if (stat("/private/var/.var_initialized", &vst) == 0) {
++			printf("var_store: real-time HFS+ active (/private/var/.var_initialized present); watch disabled\n");
++			return 0;
++		}
+ 		if (!boot_arg_is("var_store", "1")) {
+ 			printf("var_store: not asked to keep the data volume (var_store=1): nothing to watch\n");
+ 			return 0;

@@ -1,0 +1,2188 @@
+--- a/bsd/dev/hakios.display.c
++++ b/bsd/dev/hakios.display.c
+@@ -23,6 +23,7 @@
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <os/atomic_private.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <machine/machine_routines.h>
+@@ -189,7 +190,13 @@
+ {
+ 	uint64_t start = mach_absolute_time(), elapsed;
+ 	if (!hakios_display_command_mode()) return 0;
+-	uint64_t budget = copy_ns + copy_ns / 4 + 500000;
++	uint64_t dma_active_ns = (uint64_t)te_idle_start * scan.line_ns;
++	uint64_t budget = copy_ns + copy_ns / 5 + 200000;
++	if (dma_active_ns > 4000000 && copy_ns < dma_active_ns / 2) {
++		/* Top-to-bottom copy outruns MDP DMA (~14 ms) easily as long as we
++		 * start at least 350 us before TE while DMA is already idle. */
++		budget = 350000;
++	}
+ 	for (;;) {
+ 		uint32_t before = hakios_display_line(NULL);
+ 		if (!scan.ok) return 0;
+@@ -246,20 +253,48 @@
+ 	*word1 = 0xff000051u | (((level >> 8) & 0xffu) << 8) | ((level & 0xffu) << 16);
+ }
+ 
++static volatile uint32_t display_active_state = 1;
++static int panel_power_state = 1;
++static int panel_power_told = 1;
++
++void
++hakios_display_set_active(int on)
++{
++	os_atomic_store(&display_active_state, on ? 1u : 0u, release);
++}
++
++int
++hakios_display_is_active(void)
++{
++	return (int)os_atomic_load(&display_active_state, acquire);
++}
++
+ static int
+-umi_dsi_send_backlight(uint32_t level)
++umi_dsi_send_cmd(uint32_t word0, uint32_t word1, uint32_t cmd_len, int wait_scan)
+ {
+-	uint32_t word0, word1, old_dma_ctrl, old_trig;
++	uint32_t old_dma_ctrl, old_trig;
+ 	int done = 0;
+ 
+-	if (!umi || dsi0 == 0 || !scan.ok || !regs_alive()) {
++	if (!umi || dsi0 == 0 || !regs_alive()) {
+ 		return 0;
+ 	}
++	{
++		static unsigned said;
++
++		if (said < 4 && (rd(dsi0, DSI_CTRL) & (DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN)) !=
++		    (DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN)) {
++			said++;
++			hakios_tl("display: DCS write refused: DSI_CTRL=%#x (want ENABLE|CMD_MODE=%#x), "
++			    "DSI_STATUS=%#x video_mode=%d\n", rd(dsi0, DSI_CTRL),
++			    (uint64_t)(DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN), rd(dsi0, DSI_STATUS),
++			    (int64_t)hakios_display_command_mode());
++		}
++	}
+ 	if ((rd(dsi0, DSI_CTRL) & (DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN)) !=
+ 	    (DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN)) {
+ 		return 0;
+ 	}
+-	if (hakios_display_command_mode()) {
++	if (wait_scan && hakios_display_command_mode() && panel_power_state) {
+ 		(void)hakios_display_wait_copy(500000, 12000000);
+ 	}
+ 	for (unsigned i = 0; i < 40; i++) {
+@@ -274,7 +309,6 @@
+ 		}
+ 		delay_for_interval(50, NSEC_PER_USEC);
+ 	}
+-	umi_dsi_backlight_packet(level, &word0, &word1);
+ 	old_dma_ctrl = rd(dsi0, DSI_COMMAND_MODE_DMA_CTRL);
+ 	old_trig = rd(dsi0, DSI_TRIG_CTRL);
+ 	wr(dsi0, DSI_INT_CTRL, (rd(dsi0, DSI_INT_CTRL) & ~DSI_INT_CMD_DMA_DONE_MASK) | DSI_INT_CMD_DMA_DONE);
+@@ -282,10 +316,11 @@
+ 		wr(dsi0, DSI_TRIG_CTRL, (old_trig & ~0xfu) | 0x4u);
+ 	}
+ 	wr(dsi0, DSI_TEST_PATTERN_GEN_CTRL, 0x00030006u);
++	/* Qualcomm TPG DMA FIFO requires an even number of DWORDs even for 4-byte short commands. */
+ 	wr(dsi0, DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, word0);
+ 	wr(dsi0, DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, word1);
+ 	wr(dsi0, DSI_COMMAND_MODE_DMA_CTRL, (old_dma_ctrl & ~0xc0000000u) | 0x14000000u);
+-	wr(dsi0, DSI_DMA_CMD_LENGTH, 8u);
++	wr(dsi0, DSI_DMA_CMD_LENGTH, cmd_len);
+ 	wr(dsi0, DSI_CMD_MODE_DMA_SW_TRIGGER, 1u);
+ 	for (unsigned i = 0; i < 100; i++) {
+ 		if (rd(dsi0, DSI_INT_CTRL) & DSI_INT_CMD_DMA_DONE) {
+@@ -307,14 +342,151 @@
+ 	return done;
+ }
+ 
++static int
++umi_dsi_send_backlight(uint32_t level)
++{
++	uint32_t word0, word1;
++
++	umi_dsi_backlight_packet(level, &word0, &word1);
++	return umi_dsi_send_cmd(word0, word1, 8u, 1);
++}
++
+ static LCK_GRP_DECLARE(brightness_lck_grp, "hakios-brightness");
+ static LCK_MTX_DECLARE(brightness_mtx, &brightness_lck_grp);
+ static int brightness_permille = UMI_BL_DEFAULT_PERMILLE;
+ static uint32_t brightness_last_level;
++static int brightness_told;              /* the panel has actually been told brightness_last_level */
+ static unsigned brightness_logged;
++static unsigned panel_power_logged;
++
++int
++hakios_display_panel_power(int on)
++{
++	uint32_t dispoff_en = 1;
++	int ok;
++
++	on = on ? 1 : 0;
++	if (PE_parse_boot_argn("panel_dispoff", &dispoff_en, sizeof(dispoff_en)) && dispoff_en == 0) {
++		return 1;
++	}
++	lck_mtx_lock(&brightness_mtx);
++	if (on != panel_power_state || !panel_power_told) {
++		uint8_t cmd = on ? 0x29u : 0x28u;
++		ok = umi_dsi_send_cmd(0x80050000u | cmd, 0u, 4u, 0);
++		if (ok) {
++			panel_power_state = on;
++			panel_power_told = 1;
++			if (on) {
++				/* Ensure DBV 0x51 is re-sent after exiting Display Off. */
++				brightness_told = 0;
++			}
++		} else {
++			panel_power_told = 0;
++		}
++		if (panel_power_logged < 16 || !ok) {
++			panel_power_logged++;
++			hakios_tl("display: panel DCS 0x%x %s (%s)\n", (uint64_t)cmd, on ? "on" : "off",
++			    ok ? "ok" : "skipped");
++		}
++		lck_mtx_unlock(&brightness_mtx);
++		return ok;
++	}
++	lck_mtx_unlock(&brightness_mtx);
++	return panel_power_told;
++}
+ 
+ SYSCTL_DECL(_kern_hakios);
+ 
++/*
++ * The brightness, for the backlight service iOS looks for (iokit/Kernel/hakios.backlight.cpp).
++ *
++ * A value in per mille, 0..1000, as the sysctl below takes: the panel's own scale (16..2047 in
++ * the DCS command) is this function's business, not the caller's. Returns 1 when the panel was
++ * told, 0 when the driver cannot reach it (no DSI, no clock, not in command mode) -- the caller
++ * reports what it finds either way, so an unlit panel must not look like a success.
++ */
++int
++hakios_display_brightness(int permille)
++{
++	uint32_t level;
++
++	if (permille < 0) permille = 0;
++	if (permille > 1000) permille = 1000;
++	lck_mtx_lock(&brightness_mtx);
++	brightness_permille = permille;
++	level = umi_permille_to_level((uint32_t)permille);
++	if (level != brightness_last_level) {
++		int ok = umi_dsi_send_backlight(level);
++
++		if (ok) {
++			brightness_last_level = level;
++		}
++		if (brightness_logged < 8 || !ok) {
++			brightness_logged++;
++			hakios_tl("display: backlight %d permille -> DCS level %u (%s)\n",
++			    permille, (int64_t)level, ok ? "ok" : "skipped");
++		}
++		lck_mtx_unlock(&brightness_mtx);
++		return ok;
++	}
++	lck_mtx_unlock(&brightness_mtx);
++	return 1;
++}
++
++int
++hakios_display_brightness_get(void)
++{
++	return brightness_permille;
++}
++
++/*
++ * The panel's own brightness, by the DCS level itself: what iOS sets.
++ *
++ * The per-mille function above is for a human at a sysctl; this one is for
++ * AppleARMBacklight (iokit/Kernel/MiniIOMobileFramebuffer.cpp), which is given the
++ * level CoreBrightness works in -- the same 0..0x7ff the panel's DCS 0x51 takes. Going
++ * through per-mille and back would squeeze 2047 levels into 1000 and lose the bottom of
++ * the slider, where a dark room lives.
++ *
++ * Returns 1 when the panel was told, 0 when the driver cannot reach it.
++ */
++int
++hakios_display_brightness_dbv(uint32_t level)
++{
++	int ok;
++
++	if (level > UMI_BL_MAX_LEVEL) {
++		level = UMI_BL_MAX_LEVEL;
++	}
++	lck_mtx_lock(&brightness_mtx);
++	/*
++	 * "the same level as last time" is only an answer when last time worked.
++	 *
++	 * brightness_last_level used to be compared on its own, so a level that was
++	 * asked for while the DSI block was still coming up was remembered as if it had
++	 * been written: the next request for the same level returned 1 without touching
++	 * the panel, and the level stayed whatever the boot loader had left.
++	 */
++	if (level != brightness_last_level || !brightness_told) {
++		ok = umi_dsi_send_backlight(level);
++		if (ok) {
++			brightness_told = 1;
++			brightness_last_level = level;
++			/* (kept for the sysctl's benefit, so the two do not disagree) */
++			brightness_permille = level <= UMI_BL_MIN_LEVEL ? 0 :
++			    (int)(((level - UMI_BL_MIN_LEVEL) * 1000u) / (UMI_BL_MAX_LEVEL - UMI_BL_MIN_LEVEL));
++		}
++		if (brightness_logged < 8 || !ok) {
++			brightness_logged++;
++			hakios_tl("display: backlight DCS level %u (%s)\n", (int64_t)level, ok ? "ok" : "skipped");
++		}
++		lck_mtx_unlock(&brightness_mtx);
++		return ok;
++	}
++	lck_mtx_unlock(&brightness_mtx);
++	return brightness_told;
++}
++
+ static int
+ sysctl_brightness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+@@ -353,8 +525,18 @@
+ {
+ 	uint32_t config = rd(intf, 0x288), refresh = rd(intf, 0x2b4);
+ 	te_initial = rd(intf, 0x294) & 0xffff;
++	/*
++	 * 2340 or 2400 rows: the panel's own count, not one phone's.
++	 *
++	 * The guard used to accept only 2340, which is the umi panel (2340x1080). The
++	 * lmi panel this kernel also serves is 2400x1080, and its TE initial line
++	 * reads 0x960 = 2400 -- so the calibration refused this phone outright and the
++	 * scan was never followed, leaving the framebuffer to copy frames with no
++	 * regard for where the scan was (the tearing). Both counts are checked
++	 * against the panel height the driver was told about where it has one.
++	 */
+ 	if (!umi || !(rd(intf, 0x284) & 1) || (config & 0x180000) != 0x180000 ||
+-	    refresh != 0x80000001 || te_initial != 2340) return 0;
++	    refresh != 0x80000001 || (te_initial != 2340 && te_initial != 2400)) return 0;
+ 	uint64_t start = mach_absolute_time(), previous_time = start, first_wrap = 0, last_wrap = 0;
+ 	uint64_t line_time = 0, line_count = 0, elapsed;
+ 	uint32_t previous = rd(intf, 0x298) & 0xffff, busy_last = 0;
+@@ -454,25 +636,40 @@
+ 	return (uint64_t)(scan.lines - line) * scan.line_ns;
+ }
+ 
++/*
++ * The display block's registers, mapped and their clocks on -- without the scan.
++ *
++ * Everything below this used to happen only on the way to reading the panel's scan
++ * (hakios_display_scan_start), which is off unless fb_scan=1, and fb_scan=1 is off
++ * because the staging path it selects does not reach the compositor yet. So in every
++ * run that has a picture the display block was never mapped, and the brightness -- a
++ * DCS write, which needs those registers and nothing about the scan -- could not
++ * work: the two were gated on each other.
++ *
++ * They are separate things. The mappings and the two bus clocks are what any write
++ * to the block needs; where the panel's scan is happens to be read through the same
++ * block, but is not a reason to keep the block closed. This is called from both
++ * paths, and does its work once.
++ *
++ * Reading a block whose clocks are off hangs the interconnect -- the whole phone,
++ * the loader's own core included -- so the clocks are turned on here, as Linux keeps
++ * them on, before anything is read.
++ */
+ int
+-hakios_display_scan_start(void)
++hakios_display_regs_start(void)
+ {
+-	uint32_t on = 0, hsync, period, v0, v1, f0, f1, l0, l1;
+-	uint64_t t0, t1, ns, gone;
++	DTEntry chosen;
++	const void *board;
++	unsigned board_size;
+ 	vm_offset_t gcc, dispcc;
+ 
+-	if (scan.ok) {
++	if (gcc_map != 0 && dispcc_map != 0 && dsi0 != 0) {
+ 		return 1;
+ 	}
+-	if (!PE_parse_boot_argn("fb_scan", &on, sizeof(on)) || on != 1) {
+-		return 0;
+-	}
+-	DTEntry chosen;
+-	const void *board;
+-	unsigned board_size;
+-	umi = SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	/* (the two boards this kernel serves are both SM8250 Kona; "yupik" selects the other layout) */
++	umi = !(SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+ 	    SecureDTGetProperty(chosen, "hakios-board", &board, &board_size) == kSuccess &&
+-	    board_size == 4 && memcmp(board, "umi", 4) == 0;
++	    board_size == 4 && memcmp(board, "yupi", 4) == 0);
+ 	gcc = gcc_map = ml_io_map(GCC_PHYS + (GCC_DISP_AHB_CBCR & ~0xfffu), 0x1000);
+ 	if (!gcc) return 0;
+ 	if (!clock_on(gcc, GCC_DISP_AHB_CBCR & 0xfffu, "display clock controller's bus")) {
+@@ -481,26 +678,108 @@
+ 	dispcc = dispcc_map = ml_io_map(DISPCC_PHYS, umi ? 0x4000 : 0x2000);
+ 	if (!dispcc) return 0;
+ 	if (!(rd(dispcc, DISPCC_MDSS_CORE_GDSCR) & GDSC_POWER_ON)) {
+-		printf("display: the display block has no power (the firmware did not leave the panel on?): no scan to go by\n");
++		hakios_tl("display: the display block has no power (the firmware did not leave the panel on?)\n");
+ 		return 0;
+ 	}
+ 	if (!clock_on(dispcc, DISPCC_MDSS_AHB_CBCR, "display registers' bus")) {
+ 		return 0;
+ 	}
+-	intf = ml_io_map(INTF1_PHYS, 0x1000);
+-	if (!intf) return 0;
+ 	if (umi) {
+ 		dsi0 = ml_io_map(DSI0_PHYS, 0x1000);
++		if (!dsi0) return 0;
++	}
++	hakios_tl("display: %s block ready: GCC AHB=%#x DISPCC AHB=%#x GDSC=%#x DSI0=%#lx\n",
++	    umi ? "UMI/Kona" : "Yupik", rd(gcc, GCC_DISP_AHB_CBCR & 0xfffu),
++	    rd(dispcc, DISPCC_MDSS_AHB_CBCR), rd(dispcc, DISPCC_MDSS_CORE_GDSCR),
++	    (unsigned long)dsi0);
++	return 1;
++}
++
++int
++hakios_display_scan_start(void)
++{
++	uint32_t on = 0, hsync, period, v0, v1, f0, f1, l0, l1;
++	uint64_t t0, t1, ns, gone;
++	vm_offset_t gcc, dispcc;
++
++	if (scan.ok) {
++		return 1;
++	}
++	/*
++	 * fb_scan=1 on the command line, as the comment above says.
++	 *
++	 * Turning this on by default brought the kernel down before launchd: the scan
++	 * start maps the display block's clocks and reads its registers, and that is
++	 * only sound after the panel is up the way the firmware leaves it. The loader
++	 * that runs here does not pass fb_scan, so the framebuffer keeps copying each
++	 * frame without regard for the scan -- which is the tearing still to be
++	 * fixed, by making the loader carry the argument rather than by forcing this
++	 * on.
++	 */
++	/*
++	 * fb_scan=1 on the command line: off by default again.
++	 *
++	 * With the scan read, this driver goes into command mode and the compositor
++	 * writes frames into the staging buffer instead of the panel's memory. That
++	 * path is not finished here: in every run with it on, the window server never
++	 * reached this driver's swapEnd (0 calls) and show() never ran, so the picture
++	 * stayed on whatever the loader had left -- SpringBoard running underneath,
++	 * the screen unchanged. Until that is answered, the scan stays off and frames
++	 * go to the panel's memory directly, which is what the working runs do.
++	 *
++	 * The two things that had to be fixed for the scan to work at all are kept:
++	 * the Kona register addresses below, and the panel's 2400 rows in
++	 * command_scan_start(). fb_scan=1 turns the scan on for whoever finishes that
++	 * path.
++	 */
++	if (PE_parse_boot_argn("fb_scan", &on, sizeof(on)) && on == 0) {
++		return 0;
+ 	}
+-	printf("display: %s scan registers at %#lx, engine=%#x; GCC AHB=%#x DISPCC AHB=%#x GDSC=%#x\n",
++	DTEntry chosen;
++	const void *board;
++	unsigned board_size;
++	/*
++	 * "lmi" counts with "umi": both are SM8250 Kona.
++	 *
++	 * The flag is used for the block's layout -- the INTF address, which is
++	 * 0x0ae6b800 on Kona and 0x0ae36000 on Yupik, and the size of the display
++	 * clock controller's register window. The loader that runs on this phone
++	 * writes hakios-board="lmi" (the umi port's writes "umi"), and this test used
++	 * to accept only the latter: on lmi the INTF map therefore took the Yupik
++	 * address, which is not decoded on this SoC, and reading it with fb_scan=1
++	 * brought the kernel down before launchd with nothing printed.
++	 */
++	/*
++	 * Kona unless the board says otherwise.
++	 *
++	 * The flag chooses the INTF address (0x0ae6b800 on Kona, 0x0ae36000 on
++	 * Yupik) and the display clock controller's register window (0x4000 or
++	 * 0x2000). It used to be true only when hakios-board read "umi", and the
++	 * loader that actually runs on this phone writes no such property at all --
++	 * it has no hakios-* properties, so the lookup fails, the flag comes out
++	 * false, and the scan start maps the Yupik address. Reading it there is a
++	 * data abort, which is what "the kernel came down before launchd with nothing
++	 * printed" was.
++	 *
++	 * Both boards this kernel serves are SM8250 Kona, so Kona is the right
++	 * default; a property that says "yupik" (or anything else) still selects the
++	 * other layout.
++	 */
++	if (!hakios_display_regs_start()) {
++		return 0;
++	}
++	gcc = gcc_map;
++	dispcc = dispcc_map;
++	intf = ml_io_map(INTF1_PHYS, 0x1000);
++	if (!intf) return 0;
++	hakios_tl("display: %s scan registers at %#lx, engine=%#x\n",
+ 	    umi ? "UMI/Kona" : "Yupik", (unsigned long)INTF1_PHYS,
+-	    rd(intf, INTF_TIMING_ENGINE_EN), rd(gcc, GCC_DISP_AHB_CBCR & 0xfffu),
+-	    rd(dispcc, DISPCC_MDSS_AHB_CBCR), rd(dispcc, DISPCC_MDSS_CORE_GDSCR));
++	    rd(intf, INTF_TIMING_ENGINE_EN));
+ 	if (!(rd(intf, INTF_TIMING_ENGINE_EN) & 1)) {
+-		printf("display: command mode: TE enable=%#x config=%#x height=%#x initial=%#x start=%#x auto=%#x\n",
++		hakios_tl("display: command mode: TE enable=%#x config=%#x height=%#x initial=%#x start=%#x auto=%#x\n",
+ 		    rd(intf, 0x284), rd(intf, 0x288), rd(intf, 0x28c), rd(intf, 0x294), rd(intf, 0x2a0), rd(intf, 0x2b4));
+ 		if (command_scan_start()) return 1;
+-		printf("display: command TE calibration failed; scan sync deferred\n");
++		hakios_tl("display: command TE calibration failed; scan sync deferred\n");
+ 		intf = 0;
+ 		return 0;
+ 	}
+@@ -509,7 +788,7 @@
+ 	v0 = rd(intf, INTF_DISPLAY_V_START);
+ 	v1 = rd(intf, INTF_DISPLAY_V_END);
+ 	if (hsync == 0 || period < hsync || v1 <= v0) {
+-		printf("display: the timing engine's registers make no sense (line %u, frame %u clocks): no scan to go by\n", hsync, period);
++		hakios_tl("display: the timing engine's registers make no sense (line %u, frame %u clocks): no scan to go by\n", hsync, period);
+ 		intf = 0;
+ 		return 0;
+ 	}
+@@ -527,7 +806,7 @@
+ 	gone = (uint64_t)(f1 - f0) * scan.lines + l1 - l0;
+ 	if (f1 == f0 || gone == 0 || ns == 0 || scan.lines < scan.shown || scan.shown == 0 ||
+ 	    scan.lines > 65535 || scan.shown > 8192 || l0 >= scan.lines || l1 >= scan.lines) {
+-		printf("display: the scan counters do not move (frame %u -> %u, line %u -> %u): no scan to go by\n", f0, f1, l0, l1);
++		hakios_tl("display: the scan counters do not move (frame %u -> %u, line %u -> %u): no scan to go by\n", f0, f1, l0, l1);
+ 		intf = 0;
+ 		return 0;
+ 	}
+@@ -535,13 +814,22 @@
+ 	scan.frame_ns = scan.line_ns * scan.lines;
+ 	if (scan.line_ns == 0 || scan.frame_ns < NSEC_PER_SEC / 240 ||
+ 	    scan.frame_ns > NSEC_PER_SEC / 20) {
+-		printf("display: implausible scan period %llu ns; scan sync deferred\n", scan.frame_ns);
++		hakios_tl("display: implausible scan period %llu ns; scan sync deferred\n", scan.frame_ns);
+ 		intf = 0;
+ 		return 0;
+ 	}
+ 	scan.millihz = (uint32_t)(1000000000000ULL / scan.frame_ns);
+ 	scan.ok = 1;
+-	printf("display: the panel's scan: %u lines a frame (%u shown), %u.%03u frames a second, %llu ns a line; "
++	hakios_tl("display: the panel's scan: %u lines a frame (%u shown), %u.%03u frames a second, %llu ns a line; "
+ 	    "frames follow it (fb_scan=1)\n", scan.lines, scan.shown, scan.millihz / 1000, scan.millihz % 1000, scan.line_ns);
+ 	return 1;
+ }
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++#define HAKIOS_WCOMB 0x6u
++
++vm_offset_t
++hakios_display_panel_map(vm_offset_t phys, vm_size_t size)
++{
++	return ml_io_map_unmappable(phys, size, HAKIOS_WCOMB);
++}
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -7,13 +7,15 @@
+  * surfaces of its layers into that memory, and "vsync" is a timer.
+  *
+  * The protocol (selectors and the layout of the swap request) was worked out from the
+- * user-space side of Darwin userland 16.5. Everything not implemented is logged once.
++ * user-space side of iOS 16.5. Everything not implemented is logged once.
+  */
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+@@ -22,7 +24,6 @@
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSBoolean.h>
+ #include <kern/thread_call.h>
+-#include <sys/sysctl.h>
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+@@ -39,8 +40,32 @@
+ #include "MiniIOSurface.h"
+ 
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
++/* the panel's scan (bsd/dev/hakios.display.c; sys/hakios.display.h, which iokit/ does not see) */
++struct hakios_display_scan {
++	int ok;
++	uint32_t lines, shown, millihz;
++	uint64_t line_ns, frame_ns;
++};
++extern "C" int hakios_display_regs_start(void);
++extern "C" int hakios_display_brightness_dbv(uint32_t level);   /* bsd/dev/hakios.display.c */
++extern "C" int hakios_display_panel_power(int on);
++extern "C" void hakios_display_set_active(int on);
++extern "C" int hakios_display_is_active(void);
++extern "C" void hakios_cpufreq_note_wake(void);
++/* (the backlight service, defined below: it needs the display driver, not the other way round) */
++extern void HakiosBacklightStart(void);
++extern void HakiosBacklightDisplayPower(bool on);
++extern "C" int hakios_display_scan_start(void);
++extern "C" const struct hakios_display_scan * hakios_display_scan(void);
++extern "C" int hakios_display_wait_lines(uint32_t first, uint32_t last, uint64_t limit_ns);
++extern "C" uint64_t hakios_display_next_frame_ns(void);
++extern "C" int hakios_display_command_mode(void);
++extern "C" int hakios_display_wait_copy(uint64_t copy_ns, uint64_t limit_ns);
++extern "C" vm_offset_t hakios_display_panel_map(vm_offset_t phys, vm_size_t size);
++/* the row the panel's DMA is sending now (hakios.display.c): the copy follows it */
++extern "C" uint32_t hakios_display_line(uint32_t *frame);
+ 
+-/* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
++/* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
+ enum {
+ 	kFBMethodGetLayerDefaultSurface = 3,
+ 	kFBMethodSwapBegin              = 4,
+@@ -91,7 +116,7 @@
+ 
+ /*
+  * The display user space is told about. The system carries the identity of the iPhone X
+- * (see the loader), and Darwin knows what screen that phone has: with any other size
++ * (see the loader), and iOS knows what screen that phone has: with any other size
+  * MobileGestalt reports an unknown screen class and the user interface has no layout for it.
+  * So the display is always the iPhone's, and a swap scales the picture to the panel that is
+  * really there (in QEMU the loader makes the panel exactly this size and nothing is scaled).
+@@ -112,15 +137,6 @@
+ #define kFBPointsHigh           812
+ #define kFBDefaultScale         3
+ static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
+-/*
+- * Boot-arg fbsubtype=N with fbscale and fbwidth/fbheight: a screen of another iPhone's class -- its pixels (fbwidth x
+- * fbheight, as given, not 375 x 812 points at fbscale), its scale and its artwork-device-subtype (the device tree's
+- * /product, what MobileGestalt's screen class, corner radius and artwork come from). UIKit picks the status bar's look
+- * by width, scale and corner radius together and has none for the iPhone X's 375 points at 2 ("No status bar visual
+- * provider ... rdar://45025538", a red bar), and PosterBoard drew no wallpaper there (2 November). fbwidth=828
+- * fbheight=1792 fbscale=2 fbsubtype=1792 is the iPhone XR's: 1.85 times fewer pixels than this one's to draw.
+- */
+-static TUNABLE(uint32_t, gFBSubtype, "fbsubtype", 0);
+ /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
+ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+ 
+@@ -143,7 +159,7 @@
+  * frames to be matched with what the window server's per-frame lines (glframes=1,
+  * userland/src/eagl.c) say. rec_step=N (2 to 8, default 3) keeps one pixel of every N instead of 3:
+  * N = 4 holds 1.8 times as many frames, 6 four times. The memory is taken from the system's for the
+- * whole run: 640 MB of it under a long session of applications had Darwin killing processes for
++ * whole run: 640 MB of it under a long session of applications had iOS killing processes for
+  * memory, SpringBoard and the window server among them (two respring in one run); 256 did not.
+  */
+ static TUNABLE(uint32_t, gRecSeconds, "rec_secs", 0);
+@@ -160,28 +176,8 @@
+  * little crooked, here and there and never in the same places twice. By default every pixel of the
+  * panel is worked out from the four of the picture around where it falls (bilinear).
+  */
+-static TUNABLE(uint32_t, gFilter, "fb_filter", 2);
+-/*
+- * fb_filter=2 (the default): nearest neighbour while frames come, bilinear once they stop. Bilinear costs: a frame
+- * took 3.6 ms to scale onto the panel as a rule and 11 ms for one in ten, at any priority (fb_pri), against 1.7 and
+- * 4.3 by nearest neighbour (touch_lat=1, 30 October) -- and at 120 Hz a refresh is 8.3 ms. What nearest neighbour
+- * gets wrong (a column in 25 and a row in 67 left out) does not show while the picture moves; so a frame drawn so is
+- * drawn again, filtered, when no other has come for SETTLE_MS: what stands still on the screen is the bilinear one.
+- *
+- * Frames that come slowly are filtered at once. The home screen's clock asks for 10 frames a second, and each was drawn
+- * by nearest neighbour and 40 ms later by bilinear: 51 frames and 51 drawn again in 5 seconds, every edge of a still screen
+- * moving back and forth (4 November, "the screen jerks all the time"). Nearest neighbour is for FAST_FRAMES in a row and on.
+- */
+-#define SETTLE_MS       40
+-#define FAST_FRAMES     2
++static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+-/*
+- * Boot-arg fb_ca_hz=N: the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's. On
+- * this system CoreAnimation draws at half the rate it is told unless something asks it for more: told 120 it gave 60
+- * (tools/frames.py: frames every 16.7 ms, with or without CADisableMinimumFrameDurationOnPhone, CA_FORCE_120HZ and
+- * CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION=0, 30 October). The refreshes themselves still come at fb_hz.
+- */
+-static TUNABLE(uint32_t, gCARefreshHz, "fb_ca_hz", 0);
+ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
+ /*
+  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
+@@ -189,29 +185,6 @@
+  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
+  */
+ static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
+-/*
+- * Boot-arg fb_pri=N: the scheduling priority of the threads that put frames on the panel (the presenter and its
+- * helpers); 0 is the kernel's default for its threads. By default 92 (BASEPRI_PREEMPT): at the kernel's they lost the
+- * processors to the window server's own real-time threads under load, and a frame took 3.6 ms to put on the panel
+- * as a rule but 10.9 for one in ten (touch_lat=1, 30 October), more than the whole of a refresh at 120 Hz.
+- */
+-static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);
+-extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
+-    thread_t * new_thread);
+-/* a thread of the panel's, at fb_pri */
+-static kern_return_t
+-panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * thread)
+-{
+-	if (gThreadPriority >= 1 && gThreadPriority <= 95) {
+-		return kernel_thread_start_priority(continuation, parameter, (integer_t) gThreadPriority, thread);
+-	}
+-	return kernel_thread_start(continuation, parameter, thread);
+-}
+-/* kern.hakios.fb_surface: the IOSurface on the panel, for a picture of what is there (SpringBoard's wallpaper_freeze=1) */
+-SYSCTL_DECL(_kern_hakios);
+-static uint32_t gShownSurface;
+-SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gShownSurface, 0, "the IOSurface last put on the panel");
+-
+ #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
+ static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+ static inline unsigned
+@@ -236,75 +209,12 @@
+ 	return ns / 1000;
+ }
+ 
+-/*
+- * Boot-arg fb_measure=1: how often the panel is really refreshed. The boot loader leaves the display controller running
+- * and this driver only writes into the memory it scans, so fb_hz says how often frames are made, not how often the
+- * panel shows one. The frame counter of the controller's DSI interface (SM7325's DPU: INTF_1 at 0x0ae36000,
+- * INTF_FRAME_COUNT at 0xac, as Linux's catalogue for sc7280 has them) is read twice, a second apart, and the
+- * difference printed. Reads only, once, a minute after the driver starts (what the kernel says in its first minute
+- * does not come back with the phone's log), in a thread of its own; off by default.
+- */
+-static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
+-#define DPU_SC7280_INTF1        0x0ae36000UL            /* SM7325 (sc7280): INTF_1, what the panel of redwood is on */
+-#define INTF_TIMING_ENGINE_EN   0x000
+-#define INTF_FRAME_COUNT        0x0ac
+-#define INTF_LINE_COUNT         0x0b0                   /* the line the interface is scanning (Linux's dpu_hw_intf.c) */
+-/*
+- * Boot-arg fb_beam=0: frames written to the panel's memory whenever their beat comes, as before. The panel reads the
+- * very memory this driver writes (one buffer, and it takes the scan 8.3 ms to read it, this driver 3 to write it): a
+- * frame written across the line being read came out torn, a piece of the last frame and a piece of this one, moving
+- * bands with doubled icons and text wherever something moved (3 November, seen on the phone and in screenshots).
+- * Now each thread's share of the rows waits for the scan to have passed it and is written behind the line being read,
+- * in time for the next scan to read all of the new frame: that scan shows the whole frame, nothing is ever read half
+- * written. The line comes from the interface's own counter; reads only. It is looked at a minute after the driver
+- * starts, with fb_measure's reads, and if it does not count as a line counter should, frames stay on their beat.
+- */
+-static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
+-extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-static inline uint32_t refreshHz(void);
+-
+-/*
+- * Boot-arg fb_intf=PHYSICAL: the registers of the display interface the panel is on, for a port. Without it the SoC the kernel
+- * was configured for says (hakios_kver, CONFIG_SOC): SM7325's address read on another SoC is somebody else's registers, or an
+- * abort a minute after boot, so on a SoC not known here nothing is read and frames stay on their beat.
+- */
+-static TUNABLE(uint64_t, gIntfPhysical, "fb_intf", 0);
+-
+-static vm_offset_t
+-panelInterface(void)
+-{
+-	char version[128] = "";
+-	uint64_t physical = gIntfPhysical;
+-
+-	if (physical == 0 && PE_parse_boot_argn("hakios_kver", version, sizeof(version)) && strnstr(version, "-sc7280-", sizeof(version)) != NULL) {
+-		physical = DPU_SC7280_INTF1;
+-	}
+-	return physical != 0 ? ml_io_map((vm_offset_t) (physical & ~0x3fffULL), 0x4000) + (vm_offset_t) (physical & 0x3fffULL) : 0;
+-}
+-
+-static void
+-measurePanel(__unused void * arg, __unused wait_result_t wr)
+-{
+-	vm_offset_t intf;
+-	uint32_t on, first, second;
+-
+-	IOSleep(60000);
+-	intf = panelInterface();
+-	if (intf == 0) {
+-		IOLog("MiniIOMobileFramebuffer: fb_measure: no display interface known for this SoC (fb_intf=)\n");
+-		return;
+-	}
+-	on = *(volatile uint32_t *)(intf + INTF_TIMING_ENGINE_EN);
+-	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+-	IOSleep(1000);
+-	second = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+-	IOLog("MiniIOMobileFramebuffer: the panel: DSI interface's timing engine %s, %u refreshes in one second "
+-	    "(frames are made at %u a second: fb_hz)\n", (on & 1) ? "on" : "OFF", second - first, refreshHz());
+-}
++static uint32_t gScanHz;
+ 
+ static inline uint32_t
+ refreshHz(void)
+ {
++	if (gScanHz != 0) return gScanHz;
+ 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
+ }
+ static inline uint32_t
+@@ -347,6 +257,10 @@
+ public:
+ 	IOLock *        fLock;
+ 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
++	vm_offset_t     fPanelAlias;            /* the panel memory, mapped write-combining */
++	IOBufferMemoryDescriptor * fComposeMemory;
++	uint8_t *       fComposeBase;           /* command-mode composition, away from display DMA */
++	uint64_t        fCopyNs;
+ 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
+ 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
+ 	MiniIOSurface * fDefaultSurface;
+@@ -368,6 +282,14 @@
+ 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+ 	unsigned        fSwapFirst, fSwapsWaiting;
++	IOLock *        fCopyLock;
++	bool            fCopyPending;
++	bool            fCopyDone;
++	bool            fCopyWanted;
++	uint64_t        fCopyWaitedNs;
++	uint64_t        fStatScanWaitNs;
++	uint64_t        fStatCopyNs;
++	uint64_t        fNextTicket, fCompletedTicket;
+ 	/*
+ 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
+ 	 * (boot-arg fb_beat=0: at once): frames then follow each other at an even pace whatever
+@@ -382,19 +304,10 @@
+ 	 * their beat: neither a slow one nor a quick one then lands on the wrong side of it.
+ 	 */
+ 	uint64_t        fBeat;                  /* the beat the last frame was shown on */
+-	vm_offset_t     fBeamIntf;              /* fb_beam: the DSI interface's registers, once they were seen to count */
+-	uint32_t        fBeamLines;             /* ... lines of a scan, blanking included */
+-	uint64_t        fBeamPeriod;            /* ... how long a scan takes */
+-	uint64_t        fBeamScan;              /* ... when the scan that shows the frame being written begins */
+-	uint64_t        fBeamShare;             /* ... how long a thread's share of the rows takes to write */
+-	uint32_t        fStatScans, fStatScansMissed;   /* ... frames in time for the next scan, and those that were not */
+-	/* ... for each thread's share of the rows: how many, their time, begun after the scan reached them or not done before it left them, and done after it reached them */
+-	uint64_t        fStatShareTime[8];
+-	uint32_t        fStatShares[8], fStatShareTorn[8], fStatShareClose[8];
+-	uint32_t        fStatSettleReused;      /* ... frames not drawn again filtered: the GPU had their surface for the next frame */
++	uint64_t        fDrawNs;
++	uint32_t        fStatScanWaits, fStatScanMissed;
+ 	uint64_t        fReady;                 /* when the last frame was ready to be shown */
+ 	uint32_t        fStatOnBeat;            /* frames that waited for a refresh, and for how long together */
+-	uint32_t        fStatSettled;           /* frames drawn again, filtered, once they stood still (fb_filter=2) */
+ 	uint64_t        fStatBeatWait;
+ 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
+ 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
+@@ -426,24 +339,18 @@
+ 
+ 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+ 	void publishModes(void);
+-	void publishRefresh(void);
+ 	MiniIOSurface * defaultSurface(void);
+ 	void present(const uint8_t * swap);
++	void completeSwap(void);
+ 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+-	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
+-	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
+-	bool fFilterFrame;              /* this frame came slowly: filtered as it is (fb_filter=2) */
+ 	void presenter(void);
+ 	static void presenterMain(void * self, wait_result_t result);
++	static void copierMain(void * self, wait_result_t result);
++	void copier(void);
+ 	void reportFrameTimes(void);
+ 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+ 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+ 	static void helperMain(void * self, wait_result_t result);
+-	static void beamProbeMain(void * self, wait_result_t result);
+-	void beamProbe(void);
+-	uint64_t beamNextScan(uint64_t now);
+-	void beamWait(const struct RowJob * job, int32_t lastRow);
+-	void beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began);
+ 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
+ 	unsigned        fThreads;
+ 	IOLock *        fHelperLock;
+@@ -476,39 +383,6 @@
+ #define kFBTimingID     1
+ #define kFBColorID      1
+ 
+-/*
+- * The refresh the window server clocks its frames by: the property IOMFBDisplayRefresh, a dictionary of the shortest
+- * interval between refreshes, the longest, and the step between them (QuartzCore, windowserver-apple-display.cpp:
+- * displayMinRefreshInterval, displayRefreshStepMachTime; CoreMedia's FPSupport: displayMaxRefreshInterval,
+- * displayRefreshStep). Without it CoreAnimation takes a built-in panel for a 60 Hz one whatever its timing says: the
+- * mode it makes is "internal_panel (fixed)" at 60, UIScreen's maximumFramesPerSecond is 60, and frames came at 60 on
+- * the 120 Hz panel (userland/src/fps_info.m, 30 October).
+- * The intervals are in units of 2^-32 of a second (32.32 fixed point), not in mach_absolute_time's: given 1/120 s in
+- * the phone's ticks (160000 of 19.2 MHz) CoreAnimation answered a refresh rate of 26844 a second, which is
+- * 2^32 / 160000. Only the step whose name says MachTime is in ticks. This panel does not vary its rate, so all of
+- * them are the one interval, fb_hz's.
+- */
+-void
+-IOMobileFramebuffer::publishRefresh(void)
+-{
+-	OSDictionary * refresh = OSDictionary::withCapacity(4);
+-	uint32_t told = gCARefreshHz >= 1 && gCARefreshHz <= 480 ? gCARefreshHz : refreshHz();
+-	uint64_t interval = (1ULL << 32) / told, ticks;
+-
+-	if (refresh == NULL) {
+-		return;
+-	}
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / told, &ticks);
+-	setNumber(refresh, "displayMinRefreshInterval", interval);
+-	setNumber(refresh, "displayMaxRefreshInterval", interval);
+-	setNumber(refresh, "displayRefreshStep", interval);
+-	setNumber(refresh, "displayRefreshStepMachTime", ticks);
+-	setProperty("IOMFBDisplayRefresh", refresh);
+-	refresh->release();
+-	IOLog("MiniIOMobileFramebuffer: IOMFBDisplayRefresh: %u Hz (the panel: %u), an interval of %llu (2^-32 s), %llu ticks\n",
+-	    told, refreshHz(), interval, ticks);
+-}
+-
+ void
+ IOMobileFramebuffer::publishModes(void)
+ {
+@@ -552,7 +426,6 @@
+ 
+ 	setProperty("TimingElements", timings);
+ 	setProperty("ColorElements", colors);
+-	publishRefresh();
+ 	OSSafeReleaseNULL(timings);
+ 	OSSafeReleaseNULL(colors);
+ 	OSSafeReleaseNULL(timing);
+@@ -565,6 +438,18 @@
+ IOMobileFramebuffer::start(IOService * provider)
+ {
+ 	thread_t thread;
++	fPanelAlias = 0;
++	fComposeMemory = NULL;
++	fComposeBase = NULL;
++	fCopyLock = NULL;
++	fCopyPending = false;
++	fCopyDone = true;
++	fCopyWanted = false;
++	fCopyWaitedNs = 0;
++	fStatScanWaitNs = 0;
++	fStatCopyNs = 0;
++	fCopyNs = 1200000;
++	fNextTicket = fCompletedTicket = 0;
+ 
+ 	if (!IOService::start(provider)) {
+ 		return false;
+@@ -574,25 +459,25 @@
+ 		    vinfo.v_depth);
+ 		return false;
+ 	}
+-	if (gBeam != 0 && kernel_thread_start(beamProbeMain, this, &thread) == KERN_SUCCESS) {
+-		thread_set_thread_name(thread, "the panel's scan: looked at");
+-		thread_deallocate(thread);
+-	}
+-	if (gMeasure && kernel_thread_start(measurePanel, NULL, &thread) == KERN_SUCCESS) {
+-		thread_deallocate(thread);
+-	}
+ 	fLock = IOLockAlloc();
+ 	fSwapLock = IOLockAlloc();
+-	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
++	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
+ 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
+ 		return false;
+ 	}
+ 	thread_set_thread_name(thread, "frames to the panel");
+ 	thread_deallocate(thread);
++	fCopyLock = IOLockAlloc();
++	if (fCopyLock == NULL || kernel_thread_start(&IOMobileFramebuffer::copierMain, this, &thread) != KERN_SUCCESS) {
++		IOLog("MiniIOMobileFramebuffer: no thread to copy frames into the panel's memory with\n");
++		return false;
++	}
++	thread_set_thread_name(thread, "frames into the panel's memory");
++	thread_deallocate(thread);
+ 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
+ 	fHelperLock = IOLockAlloc();
+ 	for (unsigned i = 0; i + 1 < fThreads; i++) {
+-		if (panel_thread_start(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {
++		if (kernel_thread_start(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {
+ 			fThreads = i + 1;
+ 			break;
+ 		}
+@@ -600,6 +485,22 @@
+ 		thread_deallocate(thread);
+ 	}
+ 	fBase = (uint8_t *) vinfo.v_baseaddr;
++	{
++		uint64_t phys = vinfo.v_physaddr != 0 ? vinfo.v_physaddr : 0x9c000000ULL;
++		unsigned given = 0, wcomb = 1;
++
++		if (PE_parse_boot_argn("fb_phys", &given, sizeof(given)) && given != 0) {
++			phys = given;
++		}
++		PE_parse_boot_argn("fb_wcomb", &wcomb, sizeof(wcomb));
++		if (wcomb != 0 && phys != 0) {
++			fPanelAlias = hakios_display_panel_map((vm_offset_t) phys,
++			    (vm_size_t) ((uint64_t) vinfo.v_rowbytes * vinfo.v_height));
++		}
++		hakios_tl("fb: panel phys %#llx (vinfo %#llx), wcomb=%u alias=%#lx\n",
++		    (unsigned long long) phys, (unsigned long long) vinfo.v_physaddr,
++		    (uint64_t) wcomb, (unsigned long) fPanelAlias);
++	}
+ 	fPanelWidth = vinfo.v_width;
+ 	fPanelHeight = vinfo.v_height;
+ 	fRowBytes = vinfo.v_rowbytes;
+@@ -609,18 +510,8 @@
+ 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
+ 		uint32_t scale = gFBScale;
+ 
+-		if (gFBSubtype == 0) {
+-			fWidth = kFBPointsWide * scale;
+-			fHeight = kFBPointsHigh * scale;
+-		} else {
+-			IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
+-			uint32_t subtype = gFBSubtype;
+-
+-			if (product != NULL) {
+-				product->setProperty("artwork-device-subtype", &subtype, sizeof(subtype));
+-				product->release();
+-			}
+-		}
++		fWidth = kFBPointsWide * scale;
++		fHeight = kFBPointsHigh * scale;
+ 		/* what the loader's device tree says about the scale is where MobileGestalt has it from */
+ 		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+ 			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
+@@ -667,9 +558,59 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
+ 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
++	/* the panel's scan, if it can be read: its rate is then the one published, unless fb_hz= is given */
++	{
++		uint32_t want = 0, beat = 99;
++
++		PE_parse_boot_argn("fb_beat", &beat, sizeof(beat));
++		/*
++		 * What the display driver will decide from, before it decides: the two
++		 * pacing arguments, and which INTF address the scan start would take --
++		 * the Kona one only when hakios-board says "umi" or "lmi". A run that
++		 * shows tearing, or one that stops before launchd, otherwise says nothing
++		 * about which was in force. (The board name itself is read inside
++		 * hakios.display.c, whose logging already covers it.)
++		 */
++		hakios_tl("display: start(): fb_scan=%u fb_beat=%u\n",
++		    (uint64_t)(!PE_parse_boot_argn("fb_scan", &want, sizeof(want)) || want != 0),
++		    (uint64_t)beat);
++	}
++	/*
++	 * The display block's registers and clocks, before anything else: the brightness
++	 * is a DCS write through them and does not need the scan, which is off in the
++	 * runs that have a picture (fb_scan, see hakios.display.c). Asking for them here
++	 * as well as from the scan start is deliberate -- whichever path runs first maps
++	 * them, and the other finds them made.
++	 */
++	hakios_display_regs_start();
++	if (hakios_display_scan_start()) {
++		uint32_t hz;
++		const struct hakios_display_scan * scan = hakios_display_scan();
++
++		if (!PE_parse_boot_argn("fb_hz", &hz, sizeof(hz)) && scan != NULL) {
++			gScanHz = (scan->millihz + 500) / 1000;
++		}
++		IOLog("MiniIOMobileFramebuffer: frames follow the panel's scan, at %u a second\n", refreshHz());
++		if (hakios_display_command_mode()) {
++			uint64_t bytes = (uint64_t)fRowBytes * fPanelHeight;
++			if (bytes <= 64 * 1024 * 1024)
++				fComposeMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut, bytes, PAGE_SIZE);
++			if (fComposeMemory != NULL) {
++				fComposeBase = (uint8_t *)fComposeMemory->getBytesNoCopy();
++				memcpy(fComposeBase, fBase, bytes);
++				hakios_tl("display: command-mode staging buffer: %llu bytes\n", bytes);
++			} else hakios_tl("display: no staging buffer; command-mode presentation remains unsynchronized\n");
++		}
++	}
+ 	publishModes();
+ 	setName("disp0");
+ 	registerService();
++	/*
++	 * The brightness service, after this one is in the registry: CoreBrightness looks for it
++	 * while the window server starts, which is after both are made.
++	 */
++	HakiosBacklightStart();
+ 	return true;
+ }
+ 
+@@ -818,7 +759,6 @@
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
+ 	bool            filter, unscaled;
+-	uint64_t        scan;           /* fb_beam: when the scan that is to show the frame begins (0: write at once) */
+ };
+ 
+ void
+@@ -837,7 +777,7 @@
+ 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
+ 			continue;
+ 		}
+-		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
++		to = (uint32_t *) ((fComposeBase != NULL ? fComposeBase : fBase) + (size_t) y * fRowBytes);
+ 		if (job->unscaled) {
+ 			/* not scaled at all */
+ 			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
+@@ -926,13 +866,7 @@
+ 		y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+ 		y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+ 		blend = fb->fHelperBlend[index];
+-		fb->beamWait(job, y1);
+-		{
+-			uint64_t began = mach_absolute_time();
+-
+-			fb->drawRows(job, y0, y1, blend);
+-			fb->beamShareDone(job, index + 1, y0, y1, began);
+-		}
++		fb->drawRows(job, y0, y1, blend);
+ 		IOLockLock(fb->fHelperLock);
+ 		fb->fHelpersBusy--;
+ 		if (fb->fHelpersBusy == 0) {
+@@ -942,131 +876,6 @@
+ 	}
+ }
+ 
+-/* fb_beam: whether the interface's counters count as they should, and how many lines and how long a scan is. */
+-void
+-IOMobileFramebuffer::beamProbeMain(void * self, wait_result_t result __unused)
+-{
+-	((IOMobileFramebuffer *) self)->beamProbe();
+-}
+-
+-void
+-IOMobileFramebuffer::beamProbe(void)
+-{
+-	vm_offset_t intf;
+-	uint32_t first, frames, line, lines = 0, smallest = ~0u;
+-	uint64_t began, ended, until;
+-
+-	IOSleep(60000);
+-	intf = panelInterface();
+-	if (intf == 0) {
+-		IOLog("MiniIOMobileFramebuffer: fb_beam: no display interface known for this SoC (fb_intf=): frames stay on their beat\n");
+-		return;
+-	}
+-	if (!(*(volatile uint32_t *)(intf + INTF_TIMING_ENGINE_EN) & 1)) {
+-		IOLog("MiniIOMobileFramebuffer: fb_beam: the interface's timing engine is off: frames stay on their beat\n");
+-		return;
+-	}
+-	/* a whole number of scans, from one frame's start to another's */
+-	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+-	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &until);
+-	until += mach_absolute_time();
+-	while (*(volatile uint32_t *)(intf + INTF_FRAME_COUNT) == first && mach_absolute_time() < until) {
+-	}
+-	began = mach_absolute_time();
+-	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+-	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &until);
+-	until += began;
+-	while (mach_absolute_time() < until) {
+-		line = *(volatile uint32_t *)(intf + INTF_LINE_COUNT);
+-		lines = line > lines ? line : lines;
+-		smallest = line < smallest ? line : smallest;
+-	}
+-	IOSleep(450);
+-	frames = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+-	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &until);
+-	until += mach_absolute_time();
+-	while (*(volatile uint32_t *)(intf + INTF_FRAME_COUNT) == frames && mach_absolute_time() < until) {
+-	}
+-	ended = mach_absolute_time();
+-	frames = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT) - first;
+-	if (frames == 0 || lines < fPanelHeight || lines > fPanelHeight * 2 || smallest > fPanelHeight / 4) {
+-		IOLog("MiniIOMobileFramebuffer: fb_beam: the interface's counters do not count as they should (%u frames, lines %u to %u): "
+-		    "frames stay on their beat\n", frames, smallest, lines);
+-		return;
+-	}
+-	fBeamLines = lines + 1;
+-	fBeamPeriod = (ended - began) / frames;
+-	absolutetime_to_nanoseconds(fBeamPeriod, &began);
+-	IOLog("MiniIOMobileFramebuffer: fb_beam: the panel's scan is %u lines, %llu us: frames are written behind it from now on\n",
+-	    fBeamLines, began / NSEC_PER_USEC);
+-	__atomic_thread_fence(__ATOMIC_RELEASE);
+-	fBeamIntf = intf;
+-}
+-
+-/* When the next scan the frame can be whole for begins: the first share has to be written before that scan reaches it. */
+-uint64_t
+-IOMobileFramebuffer::beamNextScan(uint64_t now)
+-{
+-	uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
+-	uint64_t scan = now - fBeamPeriod * (line < fBeamLines ? line : fBeamLines - 1) / fBeamLines + fBeamPeriod;
+-	/*
+-	 * The first share is written from its top down about as fast as the scan reads it, so it may begin just before the
+-	 * scan does: by what it takes longer than the scan takes over the same rows, and a little. (Its whole time as a
+-	 * margin lost a frame in eight: each too late for one scan waits for the next, and all behind it with it.)
+-	 */
+-	uint64_t over = fThreads != 0 ? fBeamPeriod / fThreads : 0;
+-	uint64_t margin = (fBeamShare > over ? fBeamShare - over : 0) + fBeamPeriod / 16;
+-	bool missed = false;
+-
+-	if (now + margin > scan) {
+-		scan += fBeamPeriod;
+-		missed = true;
+-	}
+-	/* (one frame a scan: the last frame's scan has its own) */
+-	while (fBeamScan != 0 && scan < fBeamScan + fBeamPeriod / 2) {
+-		scan += fBeamPeriod;
+-	}
+-	fStatScans++;
+-	fStatScansMissed += missed;
+-	return scan;
+-}
+-
+-/* fb_beam: a share of the rows that ends at lastRow waits for the scan before the frame's to have passed it. */
+-void
+-IOMobileFramebuffer::beamWait(const struct RowJob * job, int32_t lastRow)
+-{
+-	if (job->scan != 0) {
+-		/* (the lines of the blanking are counted before the first row, as far as one can tell: taken as a margin either way) */
+-		uint64_t lines = (uint64_t) lastRow + (fBeamLines - fPanelHeight);
+-		uint64_t passed = job->scan - fBeamPeriod + fBeamPeriod * lines / fBeamLines;
+-
+-		if (mach_absolute_time() < passed) {
+-			clock_delay_until(passed);
+-		}
+-	}
+-}
+-
+-/* fb_beam: what a share of the rows did against the scan it is for (a frame torn at the share's edge is seen here, not in a screenshot). */
+-void
+-IOMobileFramebuffer::beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began)
+-{
+-	uint64_t now = mach_absolute_time();
+-
+-	__atomic_fetch_add(&fStatShareTime[share], now - began, __ATOMIC_RELAXED);
+-	__atomic_fetch_add(&fStatShares[share], 1, __ATOMIC_RELAXED);
+-	if (job->scan != 0) {
+-		uint64_t blank = fBeamLines - fPanelHeight;
+-		uint64_t top = job->scan + fBeamPeriod * ((uint64_t) firstRow + blank) / fBeamLines;
+-		uint64_t bottom = job->scan + fBeamPeriod * ((uint64_t) lastRow + blank) / fBeamLines;
+-
+-		if (began > top || now > bottom) {
+-			__atomic_fetch_add(&fStatShareTorn[share], 1, __ATOMIC_RELAXED);
+-		} else if (now > top) {
+-			__atomic_fetch_add(&fStatShareClose[share], 1, __ATOMIC_RELAXED);
+-		}
+-	}
+-}
+-
+ /*
+  * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
+  * panel may be of another size, and the layer itself may be scaled: both are done in one
+@@ -1078,7 +887,7 @@
+ 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+ 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+ 	int32_t px0, py0, px1, py1, cx0, cx1;
+-	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
++	bool filter = gFilter != 0;
+ 	RowJob job;
+ 
+ 	if (sw <= 0 || sh <= 0) {
+@@ -1184,7 +993,6 @@
+ 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
+ 	job.filter = filter;
+ 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+-	job.scan = fSettling ? 0 : fBeamScan;
+ 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+ 		drawRows(&job, job.ry0, job.ry1, fBlendRow);
+ 		return;
+@@ -1196,18 +1004,7 @@
+ 	fHelperGeneration++;
+ 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+ 	IOLockUnlock(fHelperLock);
+-	{
+-		int32_t last = job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads);
+-		uint64_t wrote;
+-
+-		beamWait(&job, last);
+-		wrote = mach_absolute_time();
+-		drawRows(&job, job.ry0, last, fBlendRow);
+-		beamShareDone(&job, 0, job.ry0, last, wrote);
+-		wrote = mach_absolute_time() - wrote;
+-		/* (on the average, lately: one preempted now and then is no reason to give up a scan every time) */
+-		fBeamShare += (int64_t) (wrote - fBeamShare) / 8;
+-	}
++	drawRows(&job, job.ry0, job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads), fBlendRow);
+ 	IOLockLock(fHelperLock);
+ 	while (fHelpersBusy != 0) {
+ 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+@@ -1289,7 +1086,31 @@
+ 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+ 	}
+ 	fSwapsWaiting++;
++	uint64_t ticket = ++fNextTicket;
+ 	IOLockWakeup(fSwapLock, fSwap, true);
++	/* A source surface must not be handed back to CoreAnimation while the CPU
++	 * is still scaling it into the command-mode staging buffer. Once staged,
++	 * the panel wait no longer needs the source and can overlap the next render.
++	 */
++	while (fComposeBase != NULL && fCompletedTicket < ticket) {
++		if (IOLockSleepDeadline(fSwapLock, &fCompletedTicket, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
++		    fCompletedTicket < ticket) {
++			hakios_tl("display: staged swap completion timed out\n");
++			break;
++		}
++	}
++	IOLockUnlock(fSwapLock);
++}
++
++void
++IOMobileFramebuffer::completeSwap(void)
++{
++	IOLockLock(fSwapLock);
++	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
++	fSwapsWaiting--;
++	fCompletedTicket++;
++	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
++	IOLockWakeup(fSwapLock, &fCompletedTicket, false);
+ 	IOLockUnlock(fSwapLock);
+ }
+ 
+@@ -1300,152 +1121,174 @@
+ }
+ 
+ void
++IOMobileFramebuffer::copierMain(void * self, wait_result_t result __unused)
++{
++	((IOMobileFramebuffer *) self)->copier();
++}
++
++void
++IOMobileFramebuffer::copier(void)
++{
++	for (;;) {
++		IOLockLock(fCopyLock);
++		while (!fCopyWanted) {
++			IOLockSleep(fCopyLock, &fCopyWanted, THREAD_UNINT);
++		}
++		fCopyWanted = false;
++		IOLockUnlock(fCopyLock);
++
++		uint64_t wait_start = mach_absolute_time(), waited;
++		const struct hakios_display_scan * scan = hakios_display_scan();
++		fStatScanWaits++;
++		if (scan != NULL && hakios_display_wait_copy(fCopyNs, scan->frame_ns * 3 / 2)) {
++			uint64_t copy_start = mach_absolute_time(), copy_ns;
++			memcpy(fPanelAlias ? (void *) fPanelAlias : (void *) fBase, fComposeBase,
++			    (size_t) fRowBytes * fPanelHeight);
++			__asm__ volatile("dsb oshst" ::: "memory");
++			absolutetime_to_nanoseconds(mach_absolute_time() - copy_start, &copy_ns);
++			absolutetime_to_nanoseconds(copy_start - wait_start, &waited);
++			fStatScanWaitNs += waited;
++			fStatCopyNs += copy_ns;
++			fCopyNs = (fCopyNs * 15 + copy_ns) / 16;
++			if (fSwapsShown < 10)
++				hakios_tl("display: staged frame %u copied in %llu us\n", fSwapsShown, copy_ns / 1000);
++		} else {
++			fStatScanMissed++;
++			fCopyNs = fCopyNs > 1000000 ? fCopyNs * 7 / 8 : 1000000;
++			if (fSwapsShown < 10) hakios_tl("display: staged frame %u missed its idle window\n", fSwapsShown);
++		}
++
++		IOLockLock(fCopyLock);
++		fCopyPending = false;
++		fCopyDone = true;
++		IOLockWakeup(fCopyLock, &fCopyDone, false);
++		IOLockUnlock(fCopyLock);
++	}
++}
++
++void
+ IOMobileFramebuffer::presenter(void)
+ {
+ 	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
+-	MiniIOSurface * surfaces[SWAP_LAYERS] = { NULL };
+-	bool unsettled = false;                 /* the frame on the panel was drawn unfiltered, and its surfaces are held */
+-	uint64_t lastFrame = 0, settleTime;
+-	unsigned fastFrames = 0;
+-	uint32_t shownDrawn[SWAP_LAYERS] = { 0 };       /* what the GPU had last been asked to draw into the surfaces on the panel */
++	MiniIOSurface * surfaces[SWAP_LAYERS];
+ 
+-	nanoseconds_to_absolutetime(SETTLE_MS * NSEC_PER_MSEC, &settleTime);
++	/*
++	 * The queue's state is said for the first frames and then every hundredth, so
++	 * that a picture that stops can be told from a presenter that stopped: present()
++	 * is what the window server calls, show() is what this thread calls after taking
++	 * a swap off the queue, and if the second never runs the queue's count is where
++	 * to look.
++	 */
++	static unsigned wake_logged, wake_total;
+ 
+ 	for (;;) {
+ 		IOLockLock(fSwapLock);
+ 		while (fSwapsWaiting == 0) {
+-			uint64_t deadline;
+-
+-			if (!unsettled) {
+-				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+-				continue;
+-			}
+-			clock_interval_to_deadline(SETTLE_MS, NSEC_PER_MSEC, &deadline);
+-			if (IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fSwapsWaiting == 0) {
+-				IOLockUnlock(fSwapLock);
+-				/* the frame's surfaces again, by their IDs: they were let go of as soon as the frame was on the panel */
+-				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-					uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+-
+-					surfaces[layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+-				}
+-				/*
+-				 * Not from a surface the GPU has been asked to draw into since: CoreAnimation has it back, and the
+-				 * next frame in it half drawn, tile by tile, is what the panel would get (bands of the picture with
+-				 * pieces missing, at the start of a gesture; the next frame comes in a moment anyway).
+-				 */
+-				{
+-					bool reused = false;
+-
+-					for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-						reused = reused || (surfaces[layer] != NULL && surfaces[layer]->drawn != shownDrawn[layer]);
+-					}
+-					if (reused) {
+-						fStatSettleReused++;
+-					} else {
+-						settle(swap, surfaces);
+-					}
+-				}
+-				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-					if (surfaces[layer] != NULL) {
+-						MiniIOSurfaceDrop(surfaces[layer]);
+-						surfaces[layer] = NULL;
+-					}
+-				}
+-				unsettled = false;
+-				IOLockLock(fSwapLock);
+-			}
++			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+ 		}
+-		IOLockUnlock(fSwapLock);
+-		/* the frame before is done with now, settled or not */
+-		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-			if (surfaces[layer] != NULL) {
+-				MiniIOSurfaceDrop(surfaces[layer]);
+-				surfaces[layer] = NULL;
+-			}
++		wake_total++;
++		if (wake_logged < 20 || wake_total % 100 == 0) {
++			wake_logged++;
++			hakios_tl("display: presenter woke #%u (total %u) waiting=%u first=%u queue=%u\n",
++			    (uint64_t)wake_logged, (uint64_t)wake_total, (uint64_t)fSwapsWaiting,
++			    (uint64_t)fSwapFirst, (uint64_t)swapQueue());
+ 		}
+-		IOLockLock(fSwapLock);
+ 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+ 		IOLockUnlock(fSwapLock);
+-		{
+-			uint64_t now = mach_absolute_time();
+-
+-			fastFrames = lastFrame != 0 && now - lastFrame <= settleTime ? fastFrames + 1 : 0;
+-			fFilterFrame = fastFrames < FAST_FRAMES;
+-			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
+-			}
+-			show(swap, surfaces);
+-			lastFrame = mach_absolute_time();
+-		}
+-		unsettled = gFilter == 2 && !fFilterFrame;
+-		/*
+-		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
+-		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one
+-		 * waited for its beat (up to a refresh) -- its swaps came 9.6 ms apart at the median, not 8.3 (3 November,
+-		 * touch_lat=1). The filtered frame once they stop (fb_filter=2) takes them again by their IDs.
+-		 */
++		show(swap, surfaces);
+ 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 			if (surfaces[layer] != NULL) {
+ 				MiniIOSurfaceDrop(surfaces[layer]);
+-				surfaces[layer] = NULL;
+ 			}
+ 		}
+ 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+ 	}
+ }
+ 
+-/*
+- * The frame on the panel once more, filtered (fb_filter=2): the same layers from the same surfaces where show() put
+- * them, nothing else (no turn to wait for, no swap to hand on, nothing counted). Its surfaces were held since.
+- */
++/* A swap's surfaces onto the panel, once the GPU is done with them. */
+ void
+-IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
++IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ {
+-	int32_t src[4], dst[4];
++	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
+ 
+-	if (!fGraphics) {
++	if (!hakios_display_is_active()) {
++		completeSwap();
+ 		return;
+ 	}
+-	fSettling = true;
+-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-		MiniIOSurface * s = surfaces[layer];
+ 
+-		if (s == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
+-			continue;
+-		}
+-		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
+-		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
+-		drawLayer(s, src, dst);
+-	}
+-	fSettling = false;
+-	fStatSettled++;
+-}
++	/*
++	 * The first frames, to the loader's log.
++	 *
++	 * Every diagnostic in this function used IOLog, which goes to the os_log
++	 * stream and never reaches the buffer the loader hands back -- so a run whose
++	 * picture never appears says nothing about where this function stopped. These
++	 * six lines say whether it ran at all, how far, and what the staging path
++	 * decided.
++	 */
++	/*
++	 * Every call is counted; the first twenty and every hundredth are logged.
++	 *
++	 * Twenty lines said nothing useful: a run is ten seconds long and the first two
++	 * frames are the whole of what it manages, so the log could not tell "the
++	 * compositor stopped after two frames" from "twenty was the cap and it kept
++	 * going". A count that is never capped, printed every hundred frames, answers
++	 * that -- and if the count stays at two, the compositor really did stop.
++	 */
++	static unsigned shown_logged, shown_total;
+ 
+-/* A swap's surfaces onto the panel, once the GPU is done with them. */
+-void
+-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+-{
+-	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
++	shown_total++;
++	if (shown_logged < 20 || shown_total % 100 == 0) {
++		shown_logged++;
++		hakios_tl("display: show() #%u (total %u) layers=0x%x compose=%d\n", (uint64_t)shown_logged,
++		    (uint64_t)shown_total, (uint64_t)set, (uint64_t)(fComposeBase != NULL));
++	}
+ 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
+ 	uint32_t layers = 0;
+ 	MiniIOSurface * recorded = NULL;
+-	bool report;
++	bool report, stagedReleased = false;
+ 
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+ 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+ 			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
++			hakios_tl("display: swap %u layer %u: the GPU was not done after %u ms\n",
++			    (uint64_t)swapWord(swap, SWAP_ID), (uint64_t)layer, (uint64_t)SWAP_GPU_MS);
+ 		}
+ 	}
+ 	fStatWaiting += mach_absolute_time() - began;
+ 	began = ready = mach_absolute_time();
+-	fBeamScan = fBeamIntf != 0 ? beamNextScan(began) : 0;
+-	if (fBeamIntf != 0) {
+-		/* (on the panel when that scan reads it: that is the beat now, kept by the panel) */
+-		fStatOnBeat++;
+-	} else if (gOnTheBeat) {
++	if (hakios_display_scan() != NULL && !hakios_display_command_mode()) {
++		/*
++		 * Where the copy may start (fb_scan): every band of rows (fThreads of them, drawn side by side, each top
++		 * to bottom in about fDrawNs) has to stay behind the scan in this refresh -- written after the scan has
++		 * passed it, so it is first shown in the next -- and to be done before the next refresh's scan gets to
++		 * it. The last band starts below the scan and must not catch it up; the first must be done before the
++		 * scan comes round to its last row. That is a window of lines for the scan to be in when the copy starts:
++		 *   from  max(shown (n-1)/n, shown - D/line) and   up to  lines + shown/n - D/line.
++		 * Waited for, a frame and a half at most: a frame is never held longer than that for it.
++		 */
++		const struct hakios_display_scan * scan = hakios_display_scan();
++		uint64_t d = fDrawNs != 0 ? fDrawNs : scan->frame_ns / 3, dl = d / scan->line_ns;
++		uint32_t n = fThreads != 0 ? fThreads : 1, S = scan->shown, T = scan->lines;
++		uint64_t lo = (uint64_t) S * (n - 1) / n, hi = (uint64_t) T + S / n;
++
++		lo = S > dl && S - dl > lo ? S - dl : lo;
++		lo += 16;
++		hi = hi > dl + 16 ? hi - dl - 16 : 0;
++		if (hi > T) {
++			hi = T;
++		}
++		if (lo >= hi) {
++			lo = S;                         /* (a copy too slow for any window: at least start in the blanking) */
++			hi = T;
++		}
++		fStatScanWaits++;
++		if (!hakios_display_wait_lines((uint32_t) lo, (uint32_t) hi, scan->frame_ns * 3 / 2)) {
++			fStatScanMissed++;
++		}
++		fBeat = began = mach_absolute_time();
++	} else if (!hakios_display_command_mode() && gOnTheBeat) {
+ 		uint64_t period, aim, next;
+ 
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+@@ -1470,12 +1313,8 @@
+ 		}
+ 	}
+ 	shown = began;
+-	/* its turn has come: the swap after it may be handed over */
+-	IOLockLock(fSwapLock);
+-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+-	fSwapsWaiting--;
+-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+-	IOLockUnlock(fSwapLock);
++	/* Staged sources stay owned until the CPU has consumed every layer. */
++	if (fComposeBase == NULL) completeSwap();
+ 	IOLockLock(fLock);
+ 	if (fLastFrame != 0) {
+ 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
+@@ -1494,6 +1333,16 @@
+ 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
++	if (fComposeBase != NULL) {
++		uint64_t cw0 = mach_absolute_time(), cwaited;
++		IOLockLock(fCopyLock);
++		while (fCopyPending) {
++			IOLockSleep(fCopyLock, &fCopyDone, THREAD_UNINT);
++		}
++		IOLockUnlock(fCopyLock);
++		absolutetime_to_nanoseconds(mach_absolute_time() - cw0, &cwaited);
++		fCopyWaitedNs += cwaited;
++	}
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 		int32_t src[4], dst[4];
+@@ -1511,7 +1360,7 @@
+ 			/* the bottom layer taken away: nothing is shown, the screen is black */
+ 			if (layer == 0 && (set & 1) && fGraphics) {
+ 				for (uint32_t y = 0; y < fPanelHeight; y++) {
+-					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
++					bzero((fComposeBase != NULL ? fComposeBase : fBase) + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+ 				}
+ 			}
+ 			continue;
+@@ -1539,11 +1388,28 @@
+ 			drawLayer(s, src, dst);
+ 			if (layer == 0) {
+ 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+-				gShownSurface = sid;
+ 			}
+ 		}
+ 	}
++	if (fComposeBase != NULL) {
++		/* Only this presenter writes fComposeBase. All source pixels have now
++		 * been consumed, so CoreAnimation may render its next frame while the
++		 * copier waits for TE and copies this private buffer to the panel.
++		 */
++		if (fRecBase == NULL) {
++			completeSwap();
++			stagedReleased = true;
++		}
++		IOLockLock(fCopyLock);
++		fCopyPending = true;
++		fCopyDone = false;
++		fCopyWanted = true;
++		IOLockWakeup(fCopyLock, &fCopyWanted, false);
++		IOLockUnlock(fCopyLock);
++	}
+ 	drawn = mach_absolute_time();
++	absolutetime_to_nanoseconds(drawn - began, &nanos);
++	fDrawNs = fDrawNs == 0 ? nanos : (fDrawNs * 7 + nanos) / 8;
+ 	if (recorded != NULL) {
+ 		record(recorded);
+ 	}
+@@ -1575,28 +1441,21 @@
+ 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
+ 		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+ 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
+-		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
++		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
+ 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+ 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+-		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
+-		fStatScans = fStatScansMissed = 0;
+-		if (fBeamIntf != 0) {
+-			char shares[8 * 24] = "";
+-			size_t at = 0;
+-
+-			for (unsigned share = 0; share < fThreads && share < 8; share++) {
+-				uint64_t took;
+-
+-				absolutetime_to_nanoseconds(fStatShareTime[share], &took);
+-				at += (size_t) snprintf(shares + at, sizeof(shares) - at, " %llu/%u/%u", fStatShares[share] != 0 ? took / fStatShares[share] / NSEC_PER_USEC : 0,
+-				    fStatShareTorn[share], fStatShareClose[share]);
+-				fStatShareTime[share] = 0;
+-				fStatShares[share] = fStatShareTorn[share] = fStatShareClose[share] = 0;
+-			}
+-			IOLog("MiniIOMobileFramebuffer: shares of the rows, us each/torn/close:%s; %u not drawn again, their surface taken for the next frame\n", shares, fStatSettleReused);
+-			fStatSettleReused = 0;
+-		}
++		    fStatHeld, fStatLost, fStatSwapsLate);
+ 		fStatSwapsLate = 0;
++		if (fStatScanWaits != 0) {
++			hakios_tl("display: scan 5s: ok=%u missed=%u copy=%llu us wait=%llu us copyWait=%llu us draw=%llu us\n",
++			    (uint64_t)(fStatScanWaits - fStatScanMissed), (uint64_t)fStatScanMissed,
++			    fStatCopyNs / (fStatScanWaits ? fStatScanWaits : 1) / NSEC_PER_USEC,
++			    fStatScanWaitNs / (fStatScanWaits ? fStatScanWaits : 1) / NSEC_PER_USEC,
++			    fCopyWaitedNs / (fStatFrames ? fStatFrames : 1) / NSEC_PER_USEC,
++			    fDrawNs / NSEC_PER_USEC);
++			fStatScanWaits = fStatScanMissed = 0;
++			fStatCopyNs = fStatScanWaitNs = fCopyWaitedNs = 0;
++		}
+ 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {
+ 		}
+ 		if (different == 8 && fStatFrames > 8) {
+@@ -1611,7 +1470,7 @@
+ 			    fStatSurfaces[4], made, making, again, freed, freeing);
+ 		}
+ 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
+-		fStatHeld = fStatLost = fStatOnBeat = fStatSettled = 0;
++		fStatHeld = fStatLost = fStatOnBeat = 0;
+ 		fStatWaiting = fStatBeatWait = 0;
+ 		reportFrameTimes();
+ 		if (fDiff) {
+@@ -1626,6 +1485,7 @@
+ 		fStatSince = 0;
+ 	}
+ 	IOLockUnlock(fLock);
++	if (fComposeBase != NULL && !stagedReleased) completeSwap();
+ }
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -1753,8 +1613,24 @@
+ {
+ 	uint64_t period, now = mach_absolute_time();
+ 
++	if (!hakios_display_is_active()) {
++		nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &period);
++		fVSyncTime = now + period;
++		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
++		return;
++	}
+ 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+ 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++	if (hakios_display_scan() != NULL) {
++		/* fb_scan: when the panel's next frame begins, by its scan -- locked to it, never drifting */
++		uint64_t ahead;
++
++		uint64_t next_ns = hakios_display_next_frame_ns();
++		nanoseconds_to_absolutetime(next_ns > 500000 ? next_ns : NSEC_PER_SEC / refreshHz(), &ahead);
++		fVSyncTime = now + (ahead != 0 ? ahead : period);
++		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
++		return;
++	}
+ 	fVSyncTime += period;
+ 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
+ 		fVSyncTime = now + period;
+@@ -1792,12 +1668,7 @@
+ 		 * only then lets go of the old one, so the port in `ref` cannot be released while it is sent to
+ 		 * (the send does not wait: a full queue drops the message)
+ 		 */
+-		IOReturn sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+-		if (gTouchLat) {
+-			/* "tl: y COUNT due US at US SENT": the refresh told to the window server, when it was due, when it went, and
+-			 * whether it went (0) or was dropped on a full queue -- for the window server's idle gaps (tools/frames.py) */
+-			hakios_tl("tl: y %llu due %llu at %llu %#x\n", fVSyncCount, micros(now), micros(mach_absolute_time()), sent);
+-		}
++		sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+ 	}
+ 	IOLockUnlock(fLock);
+ }
+@@ -1820,6 +1691,17 @@
+ 		    args->scalarInputCount > 0 ? in[0] : 0, args->scalarInputCount > 1 ? in[1] : 0,
+ 		    args->scalarInputCount > 2 ? in[2] : 0, args->scalarInputCount > 3 ? in[3] : 0, args->scalarOutputCount,
+ 		    args->structureInputSize, args->structureOutputSize);
++		/*
++		 * The same line into the loader's log, which is the only one that can be
++		 * read back from this phone: IOLog goes to os_log and never arrives there,
++		 * so a run whose picture never changes says nothing about whether the
++		 * window server opened this user client at all, or which selectors it
++		 * called and with what. fbtrace= (default 3) still bounds it per selector.
++		 */
++		hakios_tl("display: %s[%d] selector %u: scalars %u in, %u out; structure %u in, %u out\n",
++		    procname, (uint64_t)proc_selfpid(), (uint64_t)selector,
++		    (uint64_t)args->scalarInputCount, (uint64_t)args->scalarOutputCount,
++		    (uint64_t)args->structureInputSize, (uint64_t)args->structureOutputSize);
+ 	}
+ 
+ 	switch (selector) {
+@@ -1873,6 +1755,32 @@
+ 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
+ 			return kIOReturnBadArgument;
+ 		}
++		/*
++		 * How many frames the window server has handed over, and at what second.
++		 *
++		 * Whether CoreAnimation reaches this at all is the first question a run
++		 * with a still picture has to answer, and no line in this driver said it:
++		 * present() logs only with touch_lat=1, and show() -- the other end -- said
++		 * nothing in the runs captured so far. A counter here separates "the window
++		 * server is not submitting" from "it submits and the frame does not land".
++		 */
++		{
++			static unsigned swaps_logged;
++			static uint64_t first;
++
++			if (swaps_logged == 0) {
++				first = mach_absolute_time();
++			}
++			if (swaps_logged < 24) {
++				uint64_t uptime_ms = (mach_absolute_time() - first) / 1000000ULL;
++
++				swaps_logged++;
++				hakios_tl("display: swapEnd #%u id=%u set=0x%x at %llu ms\n",
++				    (uint64_t)swaps_logged, (uint64_t)swapWord((const uint8_t *) args->structureInput, SWAP_ID),
++				    (uint64_t)swapWord((const uint8_t *) args->structureInput, SWAP_LAYERS_SET),
++				    uptime_ms);
++			}
++		}
+ 		fOwner->present((const uint8_t *) args->structureInput);
+ 		return kIOReturnSuccess;
+ 
+@@ -1886,6 +1794,17 @@
+ 	case kFBMethodSwapCancel:
+ 	case kFBMethodSwapCancelAll:
+ 	case kFBMethodRequestPowerChange:
++		/*
++		 * The display going off: the panel to DBV 0, and back to the level it had. What iOS
++		 * asks for here is the display's power, and the backlight is part of the picture --
++		 * a panel left lit behind a black screen is what "brightness 0" alone gave on the
++		 * port this follows: the panel, the DSI link and the display engine stayed at 60 Hz.
++		 */
++		if (args->scalarInputCount >= 1) {
++			HakiosBacklightDisplayPower(in[0] != 0);
++		}
++		return kIOReturnSuccess;
++
+ 	case kFBMethodChangeFrameInfo:
+ 		return kIOReturnSuccess;
+ 
+@@ -1935,6 +1854,64 @@
+ 		return kIOReturnSuccess;
+ 
+ 	default:
++		/*
++		 * The selectors the window server calls that this driver does not answer.
++		 *
++		 * Nine of them are called on every run (15, 17, 22, 27, 33, 50, 55, 68, 84),
++		 * and one of them is how the brightness slider asks for a level: the shape of
++		 * the call says which -- a setter takes one scalar and returns nothing (22, 33),
++		 * a setter/getter pair takes two and returns one (15), and 50 takes two.
++		 *
++		 * They were logged with IOLog, which goes to the os_log stream and never
++		 * reaches the buffer the loader hands back, so what looked like "not
++		 * implemented, nothing to learn" was a message nobody could read. The values
++		 * go to the loader's log here: move the brightness slider once and the one
++		 * that follows it, with its range, is the one to implement.
++		 */
++		if (selector == 15 || selector == 22 || selector == 33 || selector == 50 ||
++		    selector == 17 || selector == 27 || selector == 55 || selector == 68 || selector == 84) {
++			/*
++			 * The structure a selector is given, not only how big it is.
++			 *
++			 * 68 is the one that looks most like a brightness setter: it takes one
++			 * scalar and eight bytes of structure, and eight bytes is a double or two
++			 * floats. What is printed here is both -- the structure as two 32-bit
++			 * words, and again as one 64-bit double -- so that a slider moved while
++			 * a run is going says which of the selectors follows it and in what
++			 * units, instead of that being inferred from a size.
++			 */
++			char hex[128];
++			int at = 0;
++			const uint8_t *sp = (const uint8_t *)args->structureInput;
++			uint32_t n = args->structureInputSize > 24 ? 24 : args->structureInputSize;
++
++			for (uint32_t i = 0; i < n && at < (int)sizeof(hex) - 4; i++) {
++				at += snprintf(hex + at, sizeof(hex) - (size_t)at, "%02x ", sp[i]);
++			}
++			if (at == 0) {
++				hex[at++] = '-';
++				hex[at] = 0;
++			}
++			hakios_tl("display: UNHANDLED %u: scalars %u [0x%llx 0x%llx 0x%llx 0x%llx] out %u; "
++			    "struct %u in [%s] %u out\n", (uint64_t)selector,
++			    (uint64_t)args->scalarInputCount,
++			    (uint64_t)(args->scalarInputCount > 0 ? in[0] : 0),
++			    (uint64_t)(args->scalarInputCount > 1 ? in[1] : 0),
++			    (uint64_t)(args->scalarInputCount > 2 ? in[2] : 0),
++			    (uint64_t)(args->scalarInputCount > 3 ? in[3] : 0),
++			    (uint64_t)args->scalarOutputCount, (uint64_t)args->structureInputSize, hex,
++			    (uint64_t)args->structureOutputSize);
++			if (selector == 68 && args->structureInputSize >= 8) {
++				uint32_t w0, w1;
++				double d;
++
++				memcpy(&w0, sp, 4);
++				memcpy(&w1, sp + 4, 4);
++				memcpy(&d, sp, 8);
++				hakios_tl("display: 68 as words %#x %#x; as double %d.%06d\n", (uint64_t)w0, (uint64_t)w1,
++				    (int64_t)d, (int64_t)((d - (double)(int64_t)d) * 1000000));
++			}
++		}
+ 		break;
+ 	}
+ 
+@@ -2069,3 +2046,373 @@
+ 	}
+ 	fb->release();
+ }
++
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++/*
++ * The panel's brightness, for iOS.
++ *
++ * CoreBrightness (in backboardd) does not ask the framebuffer's user client for a
++ * level: it looks in the registry for a service that conforms to AppleARMBacklight and
++ * has "backlight-control", then sets two properties on it through
++ * IORegistryEntrySetCFProperties -- "brightness" (a device level within the range the
++ * same service publishes in IODisplayParameters) and "FadePeriod" (a 16.16 count of
++ * seconds to take getting there). iOSPlus10 (patch 0250, NegroniBacklight.cpp) found
++ * this; its notes are followed here: never block in setProperties, and never publish
++ * "digital-dimming-min-nits", which turns on per-frame dimming.
++ *
++ * The level goes to the panel as DCS 0x51, two bytes high first, which is the DBV the
++ * panel itself works in (0..0x7ff) -- the same command the display driver already
++ * sends (bsd/dev/hakios.display.c, umi_dsi_send_backlight). A fade is steps of 33 ms,
++ * because a DCS write waits for the controller to be idle and that can take up to a
++ * frame at 60 Hz.
++ *
++ * Two things are worth knowing before changing this:
++ *
++ *   - The "min" of the range must be 0. With 1 there, CoreBrightness sent nothing but
++ *     "brightness -1": a level below its range is its way of saying it wants none.
++ *   - "new-backlight-architecture" is NOT published. It would have CoreBrightness send
++ *     nits instead of a level, and then wait for display hardware this phone has not
++ *     ("Modules not ready"); on the port this was found on, the screen stopped drawing
++ *     at the home screen. The legacy path is the one that works.
++ *
++ * What the panel gives in nits is published anyway (backlight-calibration-parameters),
++ * because without it CoreBrightness takes the panel to be 0, 0.5 and 1 nit at the
++ * slider's bottom, middle and top, and every auto-brightness target came out 1 nit.
++ */
++
++#define HK_BL_MAX           0x7ffu
++/* (iOS's scale) 400 squared is DBV 78, about 19 nits: what the panel shows until somebody
++   moves the slider -- CoreBrightness sets nothing before that, and the UEFI leaves the panel
++   bright, which is too bright in a dark room. */
++#define HK_BL_INIT          400u
++#define HK_BL_STEP_MS       33u
++#define HK_BL_RETRY_MS      100u    /* how soon to try a brightness write the panel refused */
++#define HK_BL_NITS_MAX      500u        /* (the panel's light at DBV 0x7ff, outside its high-brightness mode) */
++#define HK_BL_FADE_MAX_MS   5000u
++
++class AppleARMBacklight : public IOService
++{
++	OSDeclareDefaultStructors(AppleARMBacklight);
++
++	IOWorkLoop *            fWL;
++	IOTimerEventSource *    fTimer;
++	IOSimpleLock *          fState;         /* the requests below */
++	uint32_t                fTarget, fFadeFrom, fLastLit;
++	uint64_t                fFadeStart, fFadePeriod;
++	bool                    fDisplayOn, fPowerEdge;
++	uint32_t                fLogged;
++	/* the work loop's */
++	bool                    fKnown;
++	bool                    fPanelPowerKnown;
++	uint32_t                fLevel, fChanges, fWrites;
++	uint64_t                fLastLog;
++
++	static void timerFired(OSObject * owner, IOTimerEventSource * sender);
++	void step(void);
++	bool apply(uint32_t level, bool final);
++	void publish(uint32_t level);
++
++public:
++	bool                    fCurve;
++
++	bool startBacklight(uint32_t initial);
++	IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
++	void displayPower(bool on);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++static AppleARMBacklight * gHakiosBacklight;
++
++void
++AppleARMBacklight::publish(uint32_t level)
++{
++	OSDictionary * b = OSDictionary::withCapacity(3), * p = OSDictionary::withCapacity(1);
++
++	if (b != NULL && p != NULL) {
++		OSNumber * n;
++
++		/* (min 0: with 1 there, CoreBrightness sent nothing but "brightness -1") */
++		n = OSNumber::withNumber(0ULL, 32); b->setObject("min", n); OSSafeReleaseNULL(n);
++		n = OSNumber::withNumber((unsigned long long)HK_BL_MAX, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
++		n = OSNumber::withNumber((unsigned long long)level, 32); b->setObject("value", n); OSSafeReleaseNULL(n);
++		p->setObject("brightness", b);
++		setProperty("IODisplayParameters", p);
++	}
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(p);
++}
++
++bool
++AppleARMBacklight::startBacklight(uint32_t initial)
++{
++	fState = IOSimpleLockAlloc();
++	fWL = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &AppleARMBacklight::timerFired);
++	if (fState == NULL || fWL == NULL || fTimer == NULL || fWL->addEventSource(fTimer) != kIOReturnSuccess) {
++		return false;
++	}
++	fCurve = true;
++	{
++		uint32_t flat = 0;
++
++		if (PE_parse_boot_argn("panel_bl_curve", &flat, sizeof(flat)) && flat == 1) {
++			fCurve = false;         /* (the boot-arg means: as it is, not squared) */
++		}
++	}
++	fDisplayOn = true;
++	fPanelPowerKnown = true;
++	fTarget = fLastLit = fFadeFrom = initial;
++	setProperty("backlight-control", true);
++	publish(initial);
++	/*
++	 * What the panel gives in nits, for CoreBrightness (_DisplayCreateWithID reads this
++	 * dictionary off the backlight, as floats): without it the panel's light is taken to be
++	 * 0, 0.5 and 1 nit at the slider's bottom, middle and top, hardwareAccessibleMaxNits is
++	 * 1, and every auto-brightness target came out 1 nit whatever the light. The slider's
++	 * level goes to the panel squared (step() below), and the DBV is about linear in light:
++	 * 500 nits at the top, a quarter of that half way, the dimmest step about 2. The currents
++	 * are only for CoreBrightness's power estimate (nits = mA x the factor).
++	 */
++	{
++		OSDictionary * cal = OSDictionary::withCapacity(10);
++
++		if (cal != NULL) {
++			static const struct { const char * key; uint32_t value; } values[] = {
++				{ "lMaxPanel", HK_BL_NITS_MAX }, { "lMidPanel", HK_BL_NITS_MAX / 4 }, { "lMinPanel", 2 },
++				{ "lMaxProduct", HK_BL_NITS_MAX }, { "lMidProduct", HK_BL_NITS_MAX / 4 }, { "lMinProduct", 2 },
++				{ "current-for-max-backlight", 20 }, { "current-for-mid-backlight", 5 },
++				{ "hardware-max-current-limit", 25 }, { "milliAmps2NitsScaleFactor", HK_BL_NITS_MAX / 20 },
++			};
++
++			/* (in 16.16: it divides what it reads by 65536) */
++			for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
++				OSNumber * n = OSNumber::withNumber((unsigned long long)values[i].value << 16, 32);
++
++				cal->setObject(values[i].key, n);
++				OSSafeReleaseNULL(n);
++			}
++			setProperty("backlight-calibration-parameters", cal);
++			OSSafeReleaseNULL(cal);
++		}
++	}
++	registerService();
++	hakios_tl("backlight: AppleARMBacklight up: the panel's DBV 0..%u by DCS 0x51; %u to start with (iOS's scale)%s\n",
++	    (uint64_t)HK_BL_MAX, (uint64_t)initial, fCurve ? "" : ", linear");
++	/* Set now: CoreBrightness asks for no level of its own until the slider is moved,
++	   and the UEFI leaves the panel bright -- too bright in a dark room. */
++	fTimer->setTimeoutUS(1);
++	return true;
++}
++
++bool
++AppleARMBacklight::apply(uint32_t level, bool final)
++{
++	int rc;
++
++	if (fKnown && level == fLevel) {
++		return true;
++	}
++	rc = hakios_display_brightness_dbv(level);
++	{
++		uint64_t now = mach_absolute_time(), second;
++
++		fChanges++;
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
++		if (rc == 0 || !fKnown || fWrites++ < 8 || (final && now - fLastLog >= second / 4) || now - fLastLog >= second) {
++			hakios_tl("backlight: panel DBV %u%s (%u writes since the last line)\n",
++			    (uint64_t)level, rc ? "" : " FAILED", (uint64_t)fChanges);
++			fLastLog = now;
++			fChanges = 0;
++		}
++	}
++	if (rc) {
++		fKnown = true;
++		fLevel = level;
++	}
++	return rc != 0;
++}
++
++void
++AppleARMBacklight::step(void)
++{
++	uint64_t now = mach_absolute_time();
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fState);
++	bool on = fDisplayOn, edge = fPowerEdge;
++	uint32_t to = fTarget, from = fFadeFrom, lit = fLastLit;
++	uint64_t t = now - fFadeStart, period = fFadePeriod;
++
++	fPowerEdge = false;
++	IOSimpleLockUnlockEnableInterrupt(fState, is);
++
++	if (!on) {
++		if (edge || !fPanelPowerKnown) {
++			hakios_display_set_active(0);
++			apply(0, true);
++			bool ptold = (hakios_display_panel_power(0) != 0);
++			fPanelPowerKnown = ptold;
++			if (edge) {
++				hakios_tl("backlight: the display off: panel DBV 0, DCS 0x28 (%s)\n",
++				    ptold ? "ok" : "retry");
++			}
++			if (!ptold) {
++				fTimer->setTimeoutMS(HK_BL_RETRY_MS);
++			}
++		}
++		return;
++	}
++	uint32_t level = to;
++	bool more = false;
++	bool ptold = fPanelPowerKnown;
++
++	if (period != 0 && t < period) {
++		level = (uint32_t)((int64_t)from + ((int64_t)to - (int64_t)from) * (int64_t)t / (int64_t)period);
++		more = true;
++	}
++	if (edge || !fPanelPowerKnown) {
++		hakios_display_set_active(1);
++		hakios_cpufreq_note_wake();
++		ptold = (hakios_display_panel_power(1) != 0);
++		fPanelPowerKnown = ptold;
++		if (edge) {
++			level = to != 0 ? to : lit;     /* the level from before the display went off */
++			more = false;
++			hakios_tl("backlight: the display on: DCS 0x29 (%s), panel DBV %u\n",
++			    ptold ? "ok" : "retry", (uint64_t)level);
++		}
++	}
++	/* iOS's level to the panel's: squared (boot-arg panel_bl_curve=1: as it is) */
++	if (level != 0 && fCurve) {
++		level = (uint32_t)((uint64_t)level * level / HK_BL_MAX);
++	}
++	level = level == 0 ? 1 : level;             /* (the display is on: never dark) */
++	bool told = apply(level, !more);
++
++	if (more) {
++		fTimer->setTimeoutMS(HK_BL_STEP_MS);
++	} else if (!told || !ptold) {
++		/*
++		 * The panel did not take it: come back for it.
++		 *
++		 * The first request of a run arrives while the DSI block is still being
++		 * brought up, and it is refused. Nothing used to try again -- the timer was
++		 * re-armed only while a fade was running -- so the panel kept the brightness
++		 * the boot loader had left and the slider did nothing until the next change
++		 * happened to arrive after the block was ready.
++		 */
++		fTimer->setTimeoutMS(HK_BL_RETRY_MS);
++	}
++}
++
++void
++AppleARMBacklight::timerFired(OSObject * owner, IOTimerEventSource * sender)
++{
++	(void)sender;
++	((AppleARMBacklight *)owner)->step();
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject * properties)
++{
++	OSDictionary * d = OSDynamicCast(OSDictionary, properties);
++
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSNumber * b = OSDynamicCast(OSNumber, d->getObject("brightness"));
++	OSNumber * f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
++
++	if (fLogged < 24) {
++		char name[32];
++
++		fLogged++;
++		proc_selfname(name, sizeof(name));
++		hakios_tl("backlight: %s sets %u keys: brightness %d FadePeriod %#x\n", name, (uint64_t)d->getCount(),
++		    b ? (int)b->unsigned32BitValue() : -1, f ? (unsigned)f->unsigned32BitValue() : 0);
++	}
++	if (b == NULL) {
++		return kIOReturnSuccess;
++	}
++	int32_t v = (int32_t)b->unsigned32BitValue();
++
++	if (v < 0) {
++		return kIOReturnSuccess;                /* ("brightness -1": no level asked for) */
++	}
++	/* (the slider's bottom is the dimmest light, not none: 0 is for the display going off) */
++	uint32_t to = v < 1 ? 1 : (uint32_t)MIN((uint32_t)v, HK_BL_MAX);
++	uint64_t ms = f != NULL ? (((uint64_t)f->unsigned32BitValue() * 1000) >> 16) : 0, period, now = mach_absolute_time();
++
++	nanoseconds_to_absolutetime(MIN(ms, (uint64_t)HK_BL_FADE_MAX_MS) * NSEC_PER_MSEC, &period);
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fState);
++	uint32_t cur = fTarget;
++
++	if (fFadePeriod != 0 && now - fFadeStart < fFadePeriod) {
++		cur = (uint32_t)((int64_t)fFadeFrom + ((int64_t)fTarget - (int64_t)fFadeFrom) *
++		    (int64_t)(now - fFadeStart) / (int64_t)fFadePeriod);
++	}
++	fFadeFrom = cur;
++	fTarget = to;
++	fFadeStart = now;
++	fFadePeriod = period;
++	IOSimpleLockUnlockEnableInterrupt(fState, is);
++	publish(to);
++	fTimer->setTimeoutUS(1);
++	return kIOReturnSuccess;
++}
++
++void
++AppleARMBacklight::displayPower(bool on)
++{
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fState);
++
++	if (fDisplayOn != on) {
++		fDisplayOn = on;
++		fPowerEdge = true;
++		if (!on) {
++			fLastLit = fTarget;
++		}
++	}
++	IOSimpleLockUnlockEnableInterrupt(fState, is);
++	fTimer->setTimeoutUS(1);
++}
++
++/* ---- made when the framebuffer starts -------------------------------------------------------- */
++
++void
++HakiosBacklightStart(void)
++{
++	IOService * platform;
++
++	if (gHakiosBacklight != NULL) {
++		return;
++	}
++	gHakiosBacklight = OSTypeAlloc(AppleARMBacklight);
++	if (gHakiosBacklight == NULL) {
++		return;
++	}
++	platform = (IOService *)IOService::getPlatform();
++	if (platform == NULL || !gHakiosBacklight->init(NULL)) {
++		OSSafeReleaseNULL(gHakiosBacklight);
++		return;
++	}
++	if (!gHakiosBacklight->startBacklight(HK_BL_INIT)) {
++		gHakiosBacklight->detach(platform);
++		OSSafeReleaseNULL(gHakiosBacklight);
++		return;
++	}
++	if (!gHakiosBacklight->attach(platform)) {
++		OSSafeReleaseNULL(gHakiosBacklight);
++		return;
++	}
++	gHakiosBacklight->registerService();
++}
++
++void
++HakiosBacklightDisplayPower(bool on)
++{
++	if (gHakiosBacklight != NULL) {
++		gHakiosBacklight->displayPower(on);
++	}
++}

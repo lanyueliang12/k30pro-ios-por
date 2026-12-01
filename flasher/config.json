@@ -1,0 +1,7 @@
+{
+  "overrides": {},
+  "lan_dir": "",
+  "lan_port": 18901,
+  "lan_allow_upload": true,
+  "auto_backup": true
+}

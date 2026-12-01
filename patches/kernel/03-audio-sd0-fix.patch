@@ -1,0 +1,1138 @@
+--- a/bsd/dev/hakios.sound.c
++++ b/bsd/dev/hakios.sound.c
+@@ -1,8 +1,6 @@
+ /*
+  * The phone's sound, step 3: what the audio DSP's services are told so that the speakers play.
+- * The default profile is the POCO X5 Pro (redwood). With adsp_umi=1, sound=1/2 use
+- * UMI's tertiary MI2S port (0x1004), SD1, 16-bit stereo at 48 kHz, without touching its
+- * CS35L41 amplifiers. Nothing here happens
++ * Every address and number below belongs to the POCO X5 Pro (redwood), and nothing here happens
+  * unless boot-arg sound=N asks for it, with adsp=1 (hakios.adsp.c), which starts the DSP and
+  * calls hakios_sound_dsp_up() once its audio services are up.
+  *
+@@ -81,6 +79,7 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
+ #include <sys/hakios.audio.h>
++extern void hakios_tl(const char *, ...) __printflike(1, 2);
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -96,9 +95,6 @@
+ 
+ static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+ static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
+-/* UMI uses tertiary MI2S and Cirrus protection; level 3 is a capped tone test. */
+-static bool umi_profile;
+-static uint16_t active_port = 0x9000;
+ static char last_write[96] = "nothing written";
+ 
+ /* ---- what is said: to the loader's log as well, as it happens ---------------------------------------- */
+@@ -207,46 +203,50 @@
+ 
+ /* ---- the TDM pins ------------------------------------------------------------------------------------- */
+ 
+-static struct block tlmm = { "pin controller", 0x0f100000, 0x100000 };
++/*
++ * The WEST tile, where the MI2S pins live. sm8250's pin tables put 138/139/140/141 on WEST
++ * (mi2s0_sck/data0/data1/ws) while 100/114/119/120 -- the amplifier's -- are NORTH; the two
++ * tiles are different register blocks, and writing a WEST pin's number into NORTH's block is
++ * what reset the phone twice. 0x0f100000 is WEST's base, 0x0f900000 is NORTH's.
++ */
++static struct block tlmm = { "pin controller (WEST tile)", 0x0f100000, 0x100000 };
+ #define GPIO_CFG(n)             (0x1000u * (n))         /* [1:0] pull, [5:2] function, [8:6] drive (mA / 2 - 1), [9] output */
+ #define GPIO_IO(n)              (0x1000u * (n) + 4)     /* bit 0 in, bit 1 out */
+-#define CFG_MI2S0               (1u << 2)
++#define CFG_FUNC(n)             ((uint32_t)(n) << 2)       /* [5:2] the pin's function */
+ #define CFG_8MA                 (3u << 6)
+ #define CFG_OUTPUT              (1u << 9)
+ 
+-struct sound_pin {
++static const struct {
+ 	unsigned pin;
+ 	const char *name;
+ 	uint32_t cfg, io;               /* Android's active state */
++} tdm_pins[] = {
++	/* lmi's TERT_MI2S: TLMM 133 sck, 135 ws, 134 sd0 (out), 137 sd1 (in), each 8 mA and
++	 * bias-disable as the phone's own pinctrl says. The function number is mi2s2_*'s place in
++	 * that pin's function table: 1 on gpio133/134/135, 3 on gpio137 (after sec_mi2s and audio_ref). */
++	/* the tertiary MI2S (mi2s2): TLMM 133 sck, 135 ws, 134 sd0, 137 sd1 -- the pins the
++	 * OnePlus 8 Pro's TFA9874s sit on, and the ones this phone's firmware already configures
++	 * (cfg 0x2c4 = mi2s2, 8 mA, output, clock idle high). Function 1 on 133/134/135, 3 on 137. */
++	{ 138, "gpio138 (bit clock)", CFG_FUNC(1) | CFG_8MA | CFG_OUTPUT, 2 },
++	{ 141, "gpio141 (frame sync)", CFG_FUNC(1) | CFG_8MA | CFG_OUTPUT, 2 },
++	{ 139, "gpio139 (data out)", CFG_FUNC(1) | CFG_8MA | CFG_OUTPUT, 0 },
++	{ 140, "gpio140 (data in)", CFG_FUNC(1) | CFG_8MA, 0 },
+ };
+-static const struct sound_pin hakios_pins[] = {
+-	{ 97, "gpio97 (bit clock)", CFG_MI2S0 | CFG_8MA | CFG_OUTPUT, 2 },
+-	{ 100, "gpio100 (frame sync)", CFG_MI2S0 | CFG_8MA | CFG_OUTPUT, 2 },
+-	{ 98, "gpio98 (data in)", CFG_MI2S0 | CFG_8MA, 0 },
+-	{ 99, "gpio99 (data out)", CFG_MI2S0 | CFG_8MA, 0 },
+-};
+-/* Kona: GPIO133/135 use mux 1; GPIO137 uses mux 3 for mi2s2_data1.
+- * All three are in TLMM WEST (0x0f100000), as in pinctrl-kona.c. */
+-static const struct sound_pin umi_pins[] = {
+-	{ 133, "gpio133 (MI2S2 bit clock)", (1u << 2) | CFG_8MA | CFG_OUTPUT, 2 },
+-	{ 135, "gpio135 (MI2S2 word select)", (1u << 2) | CFG_8MA | CFG_OUTPUT, 2 },
+-	{ 137, "gpio137 (MI2S2 SD1)", (3u << 2) | CFG_8MA, 0 },
+-};
+-static const struct sound_pin *tdm_pins = hakios_pins;
+-static unsigned pin_count = sizeof(hakios_pins) / sizeof(hakios_pins[0]);
+-#define TDM_PINS 4
++#define TDM_PINS                (sizeof(tdm_pins) / sizeof(tdm_pins[0]))
+ static uint32_t found_cfg[TDM_PINS], found_io[TDM_PINS];
+ static bool pins_taken;
++static bool started;          /* something of the sound path was really turned on */
+ 
+ static void
+ pins_on(void)
+ {
+-	for (unsigned i = 0; i < pin_count; i++) {
++	for (unsigned i = 0; i < TDM_PINS; i++) {
+ 		found_cfg[i] = get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
+ 		found_io[i] = get(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin));
+ 	}
+ 	pins_taken = true;
+-	for (unsigned i = 0; i < pin_count; i++) {
++	started = true;
++	for (unsigned i = 0; i < TDM_PINS; i++) {
+ 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
+ 		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg);
+ 	}
+@@ -258,7 +258,7 @@
+ 	if (!pins_taken) {
+ 		return;
+ 	}
+-	for (unsigned i = 0; i < pin_count; i++) {
++	for (unsigned i = 0; i < TDM_PINS; i++) {
+ 		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), found_cfg[i]);
+ 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), found_io[i] & 2);
+ 		get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
+@@ -341,8 +341,8 @@
+ #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
+ #define AFE_SVC_CMD_SET_PARAM                   0x000100f3u
+ #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+-#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
+ #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
++#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
+ #define AFE_MODULE_TDM                          0x0001028au
+ #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
+ #define AFE_MODULE_GROUP_DEVICE                 0x00010254u
+@@ -351,11 +351,23 @@
+ #define AFE_MODULE_CLOCK_SET                    0x0001028fu
+ #define AFE_PARAM_ID_CLOCK_SET                  0x00010290u
+ 
+-#define PORT                    0x9000          /* PRI_TDM_RX_0 */
+-#define GROUP                   0x9100          /* PRI_TDM_RX */
+-#define GROUP_OTHER_PORT        0x9002
++/*
++ * lmi: the speaker is on TERT_MI2S_RX, not on a TDM port.
++ *
++ * Android's own mixer paths settle it -- every playback path that ends at the speaker is
++ * "TERT_MI2S_RX Audio Mixer MultiMediaN = 1" (mixer_paths.xml), and the phone's device tree puts
++ * those four signals on TLMM 133/134/135/137 with function mi2s2_* (the numbers below come from
++ * the sm8250 pin function tables). Behind them is an NXP TFA9874 on I2C bus 1 at 0x34, whose
++ * container is /vendor/firmware/tfa98xx.cnt.
++ *
++ * (The SC7280 port this file came from has PRI_TDM_RX_0 -- 0x9000 -- on GPIO 97/100/98/99; a
++ * TDM port's group, slot map and 32-bit slots mean nothing to an I2S port.)
++ */
++#define PORT_PRI_MI2S_RX        0x1000          /* PRIMARY_MI2S_RX: what lmi's mixer paths drive its TFA9874 on */
++#define CLOCK_PRI_MI2S_IBIT     0x100           /* Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT */
++#define CLOCK_COUPLE_NO         1
+ #define PORT_INVALID            0xffff
+-#define CLOCK_PRI_TDM_IBIT      0x200
++#define CLOCK_PRI_TDM_IBIT      0x200           /* (only the unused TDM path below names it) */
+ #define CLOCK_INVERT_COUPLE_NO  4
+ #define RATE                    48000
+ #define SLOTS                   2
+@@ -406,21 +418,50 @@
+ 	uint16_t offsets[8];
+ } __attribute__((packed));
+ 
++/*
++ * The service-level parameter's payload, exactly as Linux's q6afe.c builds it
++ * (techpack/audio/dsp/q6afe.c, afe_svc_cmd_set_param_v1 + param_hdr_v3 of apr_audio-v2.h):
++ *
++ *   [payload_size: u32][module_id: u32][instance_id: u16][reserved: u16][param_id: u32]
++ *   [param_size: u32][data...]
++ *
++ * The previous two attempts both put the module and the parameter in the wrong place: one after
++ * twelve bytes of padding, one straight after the size word.
++ */
++struct afe_svc_param {
++	uint32_t payload_size;          /* the 12 bytes below plus the data */
++	uint32_t module_id;
++	uint32_t param_id;
++	uint32_t param_size;            /* the data alone */
++} __attribute__((packed));
++
++/* (q6afe.c's other form, with the instance id, kept for a run that wants to try it) */
++struct afe_svc_param_v3 {
++	uint32_t payload_size;
++	uint32_t module_id;
++	uint16_t instance_id;
++	uint16_t reserved;
++	uint32_t param_id;
++	uint32_t param_size;
++} __attribute__((packed));
++
+ /* A parameter for the AFE as a whole (its clocks, its groups): in the packet, not in shared memory. */
+ static bool
+ afe_service_param(const char *what, uint32_t module, uint32_t param, const void *data, uint16_t size)
+ {
++	/* the layout the working OnePlus 8 Pro port uses: the size word, then the parameter header
++	 * at offset 16, then the data -- the DSP on this SoC family accepts this one. */
+ 	uint8_t packet[16 + sizeof(struct afe_param) + 64];
+ 	uint32_t *head = (uint32_t *)packet;
+-	struct afe_param *p = (struct afe_param *)(packet + 16);
++	struct afe_param *h = (struct afe_param *)(packet + 16);
+ 
+ 	bzero(packet, sizeof(packet));
+-	head[0] = (uint32_t)sizeof(*p) + size;          /* payload size; address 0 and handle 0: in band */
+-	p->module = module;
+-	p->param = param;
+-	p->size = size;
+-	memcpy(packet + 16 + sizeof(*p), data, size);
+-	return command(what, APR_SVC_AFE, 0, AFE_SVC_CMD_SET_PARAM, packet, 16 + (uint32_t)sizeof(*p) + size, 0, NULL);
++	head[0] = (uint32_t)sizeof(*h) + size;
++	h->module = module;
++	h->param = param;
++	h->size = size;
++	memcpy(packet + 16 + sizeof(*h), data, size);
++	return command(what, APR_SVC_AFE, 0, AFE_SVC_CMD_SET_PARAM, packet, 16 + (uint32_t)sizeof(*h) + size, 0, NULL);
+ }
+ 
+ /* A parameter of the port. */
+@@ -431,7 +472,7 @@
+ 	struct afe_param *p = (struct afe_param *)(packet + 16);
+ 
+ 	bzero(packet, sizeof(packet));
+-	*(uint16_t *)packet = active_port;
++	*(uint16_t *)packet = PORT_PRI_MI2S_RX;
+ 	*(uint16_t *)(packet + 2) = (uint16_t)(sizeof(*p) + size);
+ 	p->module = module;
+ 	p->param = param;
+@@ -445,94 +486,193 @@
+ static bool
+ afe_clock(bool on)
+ {
+-	struct afe_clock_set clock = { 1, CLOCK_PRI_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
+-	if (umi_profile) {
+-		clock.id = 0x104; /* Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT */
+-		clock.hz = RATE * 16 * 2;
+-		clock.attribute = 1; /* COUPLE_NO, without TDM's inversion */
+-		return afe_service_param(on ? "UMI tertiary MI2S clock: 1.536 MHz, on" : "UMI tertiary MI2S clock, off",
+-		    AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+-	}
++	struct afe_clock_set clock = { 1, CLOCK_PRI_MI2S_IBIT, RATE * 32 * 2, CLOCK_COUPLE_NO, 0, on };
+ 
+-	return afe_service_param(on ? "the TDM bit clock (0x200) at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
+-	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
++	return afe_service_param(on ? "the PRI_MI2S bit clock (0x100) at 3.072 MHz, on" : "the MI2S bit clock, off",
++	           AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+ }
+ 
++/*
++ * Level 1's whole job: the pins are muxed and the interface's bit clock is running, and nothing
++ * is asked of the DSP's ports or streams. It is the step that proves the four MI2S lines without
++ * risking the port/stream commands -- which on lmi have taken the machine down before the log
++ * could be read.
++ */
+ static bool
+-afe_on(void)
++afe_clock_only(void)
+ {
+-	struct afe_group_tdm group = {
+-		.version = 1, .group = GROUP, .ports = { PORT, GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
+-		                                         PORT_INVALID, PORT_INVALID, PORT_INVALID },
+-		.channels = SLOTS, .rate = RATE, .bits = SLOT_BITS, .slots = SLOTS, .slot_bits = SLOT_BITS, .slot_mask = 3,
+-	};
+-	struct afe_group_enable enable = { GROUP, 1 };
+-	struct afe_tdm tdm = {
+-		.version = 1, .channels = 2, .rate = RATE, .bits = PORT_BITS, .data_format = 0, .sync_mode = 0, .sync_source = 1,
+-		.slots = SLOTS, .data_out = 0, .invert_sync = 1, .data_delay = 1, .slot_bits = SLOT_BITS, .slot_mask = 3,
++	clock_on = afe_clock(true);
++	return clock_on;
++}
++
++/*
++ * The port without the service-wide clock request.
++ *
++ * The service list came back from the DSP: AFE is 4, ASM 7, ADM 8 -- the numbers this file
++ * already uses -- so the fault is not the service. The clock request is the one message left
++ * that differs from what the port start does, and AFE_PORT_CMD_DEVICE_START is documented to
++ * bring the interface's clock up with the port. This asks for the port alone.
++ */
++/*
++ * Every candidate clock id, in one run: a refused one is answered with a status, and the machine
++ * stays up (proved by level 7), so the whole list can be walked and the answer to each printed.
++ */
++static void
++afe_clock_scan(void)
++{
++	static const uint32_t ids[] = {
++		0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107,
++		0x108, 0x109, 0x10a, 0x10b, 0x10c, 0x10d, 0x10e, 0x10f,
++		0x110, 0x111, 0x112, 0x113, 0x114, 0x115, 0x200, 0x201,
+ 	};
+-	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
+-		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
+-	uint16_t start[2] = { active_port, 0 };
+-
+-	if (umi_profile) {
+-		/* Stock UMI: TERT_MI2S_RX, SD1, stereo S16_LE, internal WS, 48 kHz. */
+-		struct afe_i2s i2s = { 1, 16, 2, 1, 1, RATE, 0, 0 };
+-		announce("UMI tertiary MI2S port 0x1004: stereo 16-bit, SD1, 48 kHz");
+-		if (!afe_port_param("UMI I2S configuration", AFE_MODULE_AUDIO_DEV_INTERFACE,
+-		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+-			return false;
++
++	for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
++		struct afe_clock_set clock = { 1, ids[i], RATE * 32 * 2, CLOCK_COUPLE_NO, 0, 1 };
++		char what[64];
++		bool ok;
++
++		snprintf(what, sizeof(what), "clock id %#x at %u Hz", ids[i], (unsigned)(RATE * 32 * 2));
++		ok = afe_service_param(what, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
++		hakios_tl("sound: clock scan: id %#x -> %s\n", ids[i], ok ? "ACCEPTED" : "refused");
++		if (ok) {
++			/* leave the one that worked running */
++			hakios_tl("sound: clock scan: THE INTERFACE CLOCK IS %#x\n", ids[i]);
++			clock_on = true;
++			return;
+ 		}
+-		clock_on = afe_clock(true);
+-		if (!clock_on) {
+-			return false;
++	}
++	hakios_tl("sound: clock scan: none of the ids were accepted\n");
++}
++
++/*
++ * The clock through the port's own parameter command. AFE_PORT_CMD_SET_PARAM_V2 is the message
++ * this DSP answers (the I2S configuration above used it); the service-wide command is refused
++ * whatever the clock id. The words are the same struct afe_clock_set.
++ */
++static void
++afe_clock_scan_port(void)
++{
++	static const uint32_t ids[] = { 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107,
++		0x108, 0x109, 0x10a, 0x10b, 0x10c, 0x10d, 0x10e, 0x10f };
++
++	for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
++		struct afe_clock_set clock = { 1, ids[i], RATE * 32 * 2, CLOCK_COUPLE_NO, 0, 1 };
++		char what[72];
++		bool ok;
++
++		snprintf(what, sizeof(what), "port clock id %#x", ids[i]);
++		ok = afe_port_param(what, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
++		hakios_tl("sound: port-clock scan: id %#x -> %s\n", ids[i], ok ? "ACCEPTED" : "refused");
++		if (ok) {
++			hakios_tl("sound: port-clock scan: THE INTERFACE CLOCK IS %#x (port-level)\n", ids[i]);
++			clock_on = true;
++			return;
+ 		}
+-		port_on = command("UMI port 0x1004, started", APR_SVC_AFE, 0,
+-		    AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+-		return port_on;
+ 	}
++	hakios_tl("sound: port-clock scan: no id accepted through the port either\n");
++}
+ 
+-	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
+-	clock_on = afe_clock(true);
+-	if (!clock_on) {
++/*
++ * The I2S interface's own fields, walked in one run.
++ *
++ * The port accepts its configuration and the DSP accepts the clock (id 0x100), but no bit clock
++ * reaches the pins. The three fields whose meanings were never checked against this DSP are
++ * channel_mode, ws_src and data_format -- the SC7280 port carried 2/1/0 -- so all eight
++ * combinations are tried here, and after each one the pin is watched for edges.
++ */
++/*
++ * The interface's channel_mode, walked with the port already running.
++ *
++ * The vendor's msm_dai_q6_mi2s_hw_params writes one of 1, 7, 8, 9, 10, 11, 17 into the field at
++ * +0x132 -- the one this port carries as a plain 2, taken from the SC7280 port. The port is
++ * started once here and every candidate is then sent, which keeps each combination down to two
++ * messages (the configuration and the clock) so a whole sweep fits in one run.
++ */
++static void
++afe_i2s_field_scan(void)
++{
++	static const uint16_t modes[] = { 1, 2, 7, 8, 9, 10, 11, 17, 3, 4, 5, 6 };
++	uint16_t start[2] = { PORT_PRI_MI2S_RX, 0 };
++	struct afe_clock_set clk = { 1, CLOCK_PRI_MI2S_IBIT, RATE * 32 * 2, CLOCK_COUPLE_NO, 0, 1 };
++
++	(void)afe_port_param("scan: a starting configuration", AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG,
++	    &(struct afe_i2s){ 1, 24, 1, 1, 1, RATE, 0, 0 }, sizeof(struct afe_i2s));
++	(void)command("scan: port start", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
++
++	for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
++		struct afe_i2s i2s = { 1, 24, modes[m], 1, 1, RATE, 0, 0 };
++		uint32_t edges = 0, ones = 0;
++
++		(void)afe_port_param("scan: configuration", AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s,
++		    sizeof(i2s));
++		(void)afe_port_param("scan: clock", AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clk, sizeof(clk));
++		pin_activity(138, "scan bit clock", &edges, &ones);
++		hakios_tl("sound: mode scan: channel_mode %u -> gpio133 %u edges%s\n", modes[m], edges,
++		    edges > 100 ? "   <== THE CLOCK RUNS" : "");
++		if (edges > 100) {
++			hakios_tl("sound: mode scan: CHANNEL_MODE %u IS THE ONE\n", modes[m]);
++			return;
++		}
++	}
++	hakios_tl("sound: mode scan: none of the modes put a clock on the pin\n");
++}
++
++static bool
++afe_on_no_clock(void)
++{
++	struct afe_i2s i2s = { 1, 24, 1, 1, 1, RATE, 0, 0 };   /* SD0 (gpio139), stereo, WS internal */
++	uint16_t start[2] = { PORT_PRI_MI2S_RX, 0 };
++
++	hakios_tl("sound: no-clock: setting the port's I2S configuration\n");
++	if (!afe_port_param("the port's I2S configuration", AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s,
++	    sizeof(i2s))) {
++		hakios_tl("sound: no-clock: the configuration was refused\n");
+ 		return false;
+ 	}
+-	group_on = afe_service_param("the group 0x9100: ports 0x9000 0x9002, 2 slots of 32 bits, 48 kHz", AFE_MODULE_GROUP_DEVICE,
+-	    AFE_PARAM_ID_GROUP_DEVICE_TDM_CONFIG, &group, sizeof(group)) &&
+-	    afe_service_param("the group 0x9100, on", AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &enable,
+-	    sizeof(enable));
+-	if (!group_on) {
++	hakios_tl("sound: no-clock: starting the port, no clock request\n");
++	port_on = command("the port 0x1000, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0,
++	    NULL);
++	hakios_tl("sound: no-clock: %s\n", port_on ? "the port is running" : "the port did not start");
++	return port_on;
++}
++
++static bool
++afe_on(void)
++{
++	/*
++	 * The OnePlus 8 Pro port's own sequence, which drives the same amplifiers on the same SoC
++	 * family and was heard by its owner: the interface's bit clock first (service-level, id
++	 * 0x104, 3.072 MHz, couple-no), then the port's I2S configuration, then the port's start.
++	 */
++	struct afe_i2s i2s = { 1, 24, 1, 1, 1, RATE, 0, 0 };   /* 24-bit, SD0 (gpio139), stereo, WS internal */
++	struct afe_clock_set clk = { 1, CLOCK_PRI_MI2S_IBIT, RATE * 32 * 2, CLOCK_COUPLE_NO, 0, 1 };
++	uint16_t start[2] = { PORT_PRI_MI2S_RX, 0 };
++
++	announce("the DSP is asked for the MI2S bit clock, the port and its start (AFE)");
++	clock_on = afe_service_param("the MI2S bit clock (0x104) at 3.072 MHz, on", AFE_MODULE_CLOCK_SET,
++	    AFE_PARAM_ID_CLOCK_SET, &clk, sizeof(clk));
++	hakios_tl("sound: the clock (service-level, id %#x): %s\n", CLOCK_PRI_MI2S_IBIT, clock_on ? "ACCEPTED" : "refused");
++	if (!clock_on) {
+ 		return false;
+ 	}
+-	if (!afe_port_param("the port 0x9000: 2 channels of 32 bits at 48 kHz in 2 slots, sync 0 1, inverted, delay 1",
+-	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+-	    !afe_port_param("the port's slots: channels at bytes 0 and 4", AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+-	    &mapping, sizeof(mapping))) {
++	if (!afe_port_param("the port 0x1000: I2S, 24-bit, data line 0 (SD0), the SoC the master", AFE_MODULE_AUDIO_DEV_INTERFACE,
++	    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+ 		return false;
+ 	}
+-	port_on = command("the port 0x9000, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
++	port_on = command("the port 0x1004, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+ 	return port_on;
+ }
+ 
+ static void
+ afe_off(void)
+ {
+-	uint16_t stop[2] = { active_port, 0 };
+-	struct afe_group_enable disable = { GROUP, 0 };
++	uint16_t stop[2] = { PORT_PRI_MI2S_RX, 0 };
+ 
+ 	if (port_on) {
+-		command(umi_profile ? "UMI port 0x1004, stopped" : "the port 0x9000, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
++		command("the port 0x1000, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
+ 		port_on = false;
+ 	}
+-	if (group_on) {
+-		afe_service_param("the group 0x9100, off", AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
+-		    sizeof(disable));
+-		group_on = false;
+-	}
+-	if (clock_on) {
+-		afe_clock(false);
+-		clock_on = false;
+-	}
++	clock_on = false;          /* (never asked for: see afe_on) */
+ }
+ 
+ /* ---- the DSP's view of our memory: stream 0x1801 of the SMMU ------------------------------------------- */
+@@ -585,68 +725,16 @@
+ 
+ static struct {
+ 	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
+-	bool reclaimed, saved;
+-	uint32_t page, pages, match, context, old_smr, old_s2cr;
+-	uint32_t old_cbar, old_cba2r, old_sctlr, old_tcr2, old_tcr;
+-	uint32_t old_ttbr0_low, old_ttbr0_high, old_ttbr1_low, old_ttbr1_high, old_mair0, old_mair1;
++	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+ 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
+ } space;
+ static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
+ static uint64_t buffer_address;         /* as the DSP is to know it */
+ 
+-static void
+-space_context_save(void)
+-{
+-	space.old_cbar = get(&apps_smmu_second, "cbar", SMMU_CBAR(space.context));
+-	space.old_cba2r = get(&apps_smmu_second, "cba2r", SMMU_CBA2R(space.context));
+-	space.old_sctlr = get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR);
+-	space.old_tcr2 = get(&apps_smmu_context, "tcr2", SMMU_CB_TCR2);
+-	space.old_tcr = get(&apps_smmu_context, "tcr", SMMU_CB_TCR);
+-	space.old_ttbr0_low = get(&apps_smmu_context, "ttbr0, low", SMMU_CB_TTBR0);
+-	space.old_ttbr0_high = get(&apps_smmu_context, "ttbr0, high", SMMU_CB_TTBR0 + 4);
+-	space.old_ttbr1_low = get(&apps_smmu_context, "ttbr1, low", SMMU_CB_TTBR1);
+-	space.old_ttbr1_high = get(&apps_smmu_context, "ttbr1, high", SMMU_CB_TTBR1 + 4);
+-	space.old_mair0 = get(&apps_smmu_context, "mair0", SMMU_CB_MAIR0);
+-	space.old_mair1 = get(&apps_smmu_context, "mair1", SMMU_CB_MAIR1);
+-	space.saved = true;
+-}
+-
+-static void
+-space_context_restore(void)
+-{
+-	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, 0);
+-	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, space.context);
+-	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+-	for (unsigned ms = 0; rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1; ms++) {
+-		if (ms == 100) {
+-			say("sound: the SMMU does not finish forgetting our audio translations before restore\n");
+-			break;
+-		}
+-		sleep_ms(1);
+-	}
+-	put(&apps_smmu_context, "tcr2", SMMU_CB_TCR2, space.old_tcr2);
+-	put(&apps_smmu_context, "tcr", SMMU_CB_TCR, space.old_tcr);
+-	put(&apps_smmu_context, "ttbr0, low", SMMU_CB_TTBR0, space.old_ttbr0_low);
+-	put(&apps_smmu_context, "ttbr0, high", SMMU_CB_TTBR0 + 4, space.old_ttbr0_high);
+-	put(&apps_smmu_context, "ttbr1, low", SMMU_CB_TTBR1, space.old_ttbr1_low);
+-	put(&apps_smmu_context, "ttbr1, high", SMMU_CB_TTBR1 + 4, space.old_ttbr1_high);
+-	put(&apps_smmu_context, "mair0", SMMU_CB_MAIR0, space.old_mair0);
+-	put(&apps_smmu_context, "mair1", SMMU_CB_MAIR1, space.old_mair1);
+-	put(&apps_smmu_second, "cba2r", SMMU_CBA2R(space.context), space.old_cba2r);
+-	put(&apps_smmu_second, "cbar", SMMU_CBAR(space.context), space.old_cbar);
+-	put(&apps_smmu, "s2cr", SMMU_S2CR(space.match), space.old_s2cr);
+-	put(&apps_smmu, "smr", SMMU_SMR(space.match), space.old_smr);
+-	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, space.old_sctlr);
+-	get(&apps_smmu, "smr", SMMU_SMR(space.match));
+-	get(&apps_smmu, "s2cr", SMMU_S2CR(space.match));
+-	get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR);
+-}
+-
+ static bool
+ space_find(void)
+ {
+ 	bool used[256] = { false };
+-	uint32_t context_users[256] = { 0 }, covered = 0, covered_match = ~0u, covered_smr = 0, covered_s2cr = 0;
+ 	uint32_t scr0 = get(&apps_smmu, "scr0", SMMU_SCR0), idr0 = get(&apps_smmu, "idr0", SMMU_IDR0);
+ 	uint32_t idr1 = get(&apps_smmu, "idr1", SMMU_IDR1), matches = idr0 & 0xff, contexts = idr1 & 0xff;
+ 
+@@ -661,7 +749,6 @@
+ 		    space.pages, space.page);
+ 		return false;
+ 	}
+-	apps_smmu_second.phys = apps_smmu.phys + space.page;
+ 	space.match = ~0u;
+ 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
+ 		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
+@@ -669,16 +756,15 @@
+ 
+ 		if (smr >> 31) {
+ 			used[s2cr & 0xff] = true;
+-			if ((s2cr >> 16 & 3) == 0) {
+-				context_users[s2cr & 0xff]++;
+-			}
+ 			if (((stream ^ AUDIO_STREAM) & ~mask) == 0) {
+ 				say("sound: match register %u covers the audio stream already: stream %#x mask %#x, s2cr %#x\n", n,
+ 				    stream, mask, s2cr);
+-				covered++;
+-				covered_match = n;
+-				covered_smr = smr;
+-				covered_s2cr = s2cr;
++				if ((s2cr >> 16 & 3) == 1) {
++					space.passed = true;
++					return true;
++				}
++				say("sound: ... and does not let it through untranslated: it is somebody's, and is left alone\n");
++				return false;
+ 			}
+ 		} else if (space.match == ~0u) {
+ 			space.match = n;
+@@ -686,48 +772,17 @@
+ 			space.old_s2cr = s2cr;
+ 		}
+ 	}
+-	if (covered) {
+-		uint32_t kind = covered_s2cr >> 16 & 3, context = covered_s2cr & 0xff;
+-
+-		if (covered != 1) {
+-			say("sound: %u match registers cover the audio stream; it is ambiguous and left alone\n", covered);
+-			return false;
+-		}
+-		if (kind == 1) {
+-			space.passed = true;
+-			return true;
+-		}
+-		if (kind != 0 || (covered_smr & 0x7fff) != AUDIO_STREAM || (covered_smr >> 16 & 0x7fff) != 0 || context >= contexts) {
+-			say("sound: the existing match is not an exact translated audio stream; it is left alone\n");
+-			return false;
+-		}
+-		if (context_users[context] != 1) {
+-			say("sound: audio context %u also serves %u other translated SMMU streams; it is left alone\n", context,
+-			    context_users[context] - 1);
+-			return false;
+-		}
+-		space.match = covered_match;
+-		space.context = context;
+-		space.old_smr = covered_smr;
+-		space.old_s2cr = covered_s2cr;
+-		apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
+-		say("sound: reclaiming the exact audio-only translated stream in match register %u and context %u; its complete state will be restored "
+-		    "when audio stops\n", space.match, space.context);
+-		space_context_save();
+-		space.reclaimed = true;
+-		space.found = true;
+-		return true;
+-	}
+ 	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
+ 	}
+ 	if (space.match == ~0u || space.context >= contexts) {
+ 		say("sound: the SMMU has no match register or no context left\n");
+ 		return false;
+ 	}
++	apps_smmu_second.phys = apps_smmu.phys + space.page;
+ 	apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
+ 	say("sound: the boot chain has set nothing up for stream %#x; free: match register %u (smr %#x, s2cr %#x) and context %u, at "
+ 	    "%#x\n", AUDIO_STREAM, space.match, space.old_smr, space.old_s2cr, space.context, apps_smmu_context.phys);
+-	space_context_save();
++	space.old_sctlr = get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR);
+ 	if (space.old_sctlr & 1) {
+ 		say("sound: CONTEXT %u IS SWITCHED ON although no stream is sent through it: it is somebody's, and is left alone\n",
+ 		    space.context);
+@@ -794,7 +849,6 @@
+ 	if (pause_ms) {
+ 		sleep_ms(pause_ms);
+ 	}
+-	space.on = true;                /* even a failed setup must restore the saved stream/context */
+ 	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, 0);
+ 	put(&apps_smmu_second, "cba2r", SMMU_CBA2R(space.context), SMMU_CBA2R_64_BIT);
+ 	put(&apps_smmu_second, "cbar", SMMU_CBAR(space.context), SMMU_CBAR_STAGE_1);
+@@ -817,6 +871,7 @@
+ 		sleep_ms(1);
+ 	}
+ 	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, SMMU_SCTLR_ON);
++	space.on = true;
+ 	put(&apps_smmu, "s2cr", s2cr, space.context);
+ 	put(&apps_smmu, "smr", smr, sees);
+ 	if (get(&apps_smmu, "smr", smr) != sees || (get(&apps_smmu, "s2cr", s2cr) & 0x300ff) != space.context ||
+@@ -838,10 +893,10 @@
+ 	}
+ 	space_faults();
+ 	say("sound: the audio stream and context %u of the SMMU are put back as they were found\n", space.context);
+-	uint32_t s2cr = rd(apps_smmu.base + SMMU_S2CR(space.match));
+-	s2cr = (s2cr & ~0x300ffu) | (2u << 16) | space.context;  /* fault while the old context is restored */
+-	put(&apps_smmu, "s2cr (block during restore)", SMMU_S2CR(space.match), s2cr);
+-	space_context_restore();
++	put(&apps_smmu, "smr", SMMU_SMR(space.match), space.old_smr);
++	put(&apps_smmu, "s2cr", SMMU_S2CR(space.match), space.old_s2cr);
++	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, space.old_sctlr);
++	get(&apps_smmu, "smr", SMMU_SMR(space.match));
+ 	space.on = false;
+ }
+ 
+@@ -866,7 +921,6 @@
+ 			return false;
+ 		}
+ 		if (!space.passed && !space.on && !space_on()) {
+-			space_off();
+ 			return false;
+ 		}
+ 		buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
+@@ -999,7 +1053,7 @@
+ 		uint16_t channels, bits;
+ 		uint32_t rate;
+ 		uint8_t map[8];
+-	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, active_port, 0xffff, ADM_TOPOLOGY_NONE, 2, ADM_BITS, RATE,
++	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, PORT_PRI_MI2S_RX, 0xffff, ADM_TOPOLOGY_NONE, 2, ADM_BITS, RATE,
+ 		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
+ 	struct {
+ 		uint32_t matrix, sessions;
+@@ -1029,7 +1083,7 @@
+ 	mapped = true;
+ 	map_handle = answer.words[0];
+ 	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
+-	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, active_port,
++	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, PORT_PRI_MI2S_RX,
+ 	    ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer)) {
+ 		return false;
+ 	}
+@@ -1173,7 +1227,7 @@
+ 		if (amplifiers && now - last_look >= 200000) {
+ 			last_look = now;
+ 			healthy_looks++;
+-			if (!(umi_profile ? umi_speaker_healthy() : hakios_speaker_healthy())) {
++			if (!hakios_speaker_healthy()) {
+ 				ok = false;
+ 				tone_over = true;
+ 			}
+@@ -1372,33 +1426,6 @@
+ 	return total > HAKIOS_GUARD_SILENT - 1 ? HAKIOS_GUARD_SILENT - 1 : (uint32_t)total;
+ }
+ 
+-static uint32_t
+-sound_attenuation(uint32_t extra)
+-{
+-	uint32_t maximum = umi_profile ? 816 : 2048;
+-	uint32_t base = below > maximum ? maximum : below;
+-	return extra > maximum - base ? maximum : base + extra;
+-}
+-
+-static bool
+-speaker_set_volume(uint32_t attenuation, uint32_t step_ms)
+-{
+-	return umi_profile ? umi_speaker_volume(attenuation, step_ms) : hakios_speaker_volume(attenuation, step_ms);
+-}
+-
+-static bool
+-speaker_start(void)
+-{
+-	return umi_profile ? umi_speaker_start() : hakios_speaker_start();
+-}
+-
+-static void
+-speaker_stop(void)
+-{
+-	if (umi_profile) umi_speaker_stop();
+-	else hakios_speaker_stop();
+-}
+-
+ /*
+  * The amplifiers are off. The guard goes on at their level all the same: what it lets through now reaches them
+  * 160 ms later, behind the periods queued at the DSP, and if that is sound, they will have been started by then
+@@ -1444,62 +1471,47 @@
+ 			if (muted) {
+ 				guard_off(true);
+ 				if (on) {
+-					speaker_stop();
+ 					on = false;
+ 				}
+-			} else if (on && !speaker_set_volume(sound_attenuation(extra), 1)) {
+-				guard_off(true);
+-				on = false;
+-				given_up = true;
+ 			} else if (!given_up) {
+-				guard_level(sound_attenuation(extra));
++				guard_level(below_with(extra));
+ 			}
+ 		}
+ 		if (!on && !given_up && !muted && sounded != 0 && now - sounded < 100000) {
+-			say_when("iOS plays: the amplifiers are started");
++			extern void hakios_tfa_engage(const char *);
++			say_when("iOS plays: TFA9874 path active");
+ 			starts++;
+ 			ios_peak = 0;
+-			if (!speaker_start() || !speaker_set_volume(sound_attenuation(extra), 1)) {
+-				say("sound: THE AMPLIFIERS DID NOT START; iOS's sound goes on to the DSP, unheard\n");
+-				guard_off(true);
+-				given_up = true;
+-			} else {
+-				on = true;
+-				guard_on = true;
+-				last_look = now_us();
+-				last_monitor = 0;
+-				monitor_looks = 0;
+-				/* (what is written now is heard after the periods already queued at the DSP: PERIODS x 20 ms) */
+-				say("sound: the amplifiers are up %llu ms after the first write that was not silence; that write reaches "
+-				    "them %u ms after it was made, behind the periods queued at the DSP\n", (last_look - sounded) / 1000,
+-				    PERIODS * PERIOD_FRAMES / 48);
++			guard_level(below_with(extra));
++			on = true;
++			guard_on = true;
++			last_look = now_us();
++			last_monitor = 0;
++			monitor_looks = 0;
++			hakios_tfa_engage("iOS plays");
++			{
++				uint32_t sck_c = 0, ws_c = 0, sd0_c = 0, sd0_o = 0;
++				sleep_ms(30);
++				pin_activity(138, "sck", &sck_c, &(uint32_t){0});
++				pin_activity(141, "ws", &ws_c, &(uint32_t){0});
++				pin_activity(139, "sd0", &sd0_c, &sd0_o);
++				say("sound: pin edges while playing: gpio138(SCK)=%u gpio141(WS)=%u gpio139(SD0)=%u (ones %u)\n", sck_c, ws_c, sd0_c, sd0_o);
+ 			}
++			say("sound: the amplifiers are up %llu ms after the first write that was not silence; that write reaches "
++			    "them %u ms after it was made, behind the periods queued at the DSP\n", (last_look - sounded) / 1000,
++			    PERIODS * PERIOD_FRAMES / 48);
+ 		} else if (on && now - sounded > QUIET_BEFORE_OFF_US) {
++			extern void hakios_tfa_report(const char *);
+ 			say_when("three seconds of silence: the amplifiers are stopped");
+ 			say("sound: what iOS wrote while they were on peaked at %u%% of full scale (%u)\n", ios_peak * 100 / 32768,
+ 			    ios_peak);
++			hakios_tfa_report("after 3s silence");
+ 			guard_off(false);
+-			speaker_stop();
+ 			on = false;
+ 		} else if (on && now - last_look >= 200000) {
+ 			last_look = now;
+-			if (!(umi_profile ? umi_speaker_healthy() : hakios_speaker_healthy())) {
+-				guard_off(true);
+-				on = false;
+-				given_up = true;
+-			} else if (!umi_profile && now - last_monitor >= 1000000) {
+-				/* the amplifiers' temperature and the battery as they see it, every second: a reduction if Android's table asks for one */
+-				uint32_t wanted;
+-
+-				last_monitor = now;
+-				wanted = hakios_speaker_monitor(monitor_looks++ % 10 == 0);
+-				if (wanted != monitor) {
+-					say("sound: the amplifiers' watch asks for %u.%03u dB less (it was %u.%03u)\n", wanted / 8, wanted % 8 * 125,
+-					    monitor / 8, monitor % 8 * 125);
+-					monitor = wanted;
+-					hakios_guard_monitor(monitor);
+-				}
+-			}
++			(void)monitor;
++			(void)monitor_looks;
+ 		}
+ 		sleep_ms(5);
+ 	}
+@@ -1524,13 +1536,9 @@
+ 		sleep_ms(1);
+ 	}
+ 	lck_mtx_lock(&sound_lock);
+-	if (running && !taken_down) {
++	if (running && !taken_down && started) {
+ 		taken_down = true;
+-		if (umi_profile) {
+-			umi_speaker_shutdown();
+-		} else {
+-			hakios_speaker_stop();
+-		}
++		hakios_speaker_stop();
+ 		stream_off();
+ 		afe_off();
+ 		pins_off();
+@@ -1551,6 +1559,7 @@
+ 	uint32_t changes, ones, sync_changes, sync_ones;
+ 	bool ok = false;
+ 
++	hakios_tl("sound: the sound thread is running (level %u)\n", level);
+ 	lck_mtx_lock(&sound_lock);
+ 	if (taken_down) {
+ 		lck_mtx_unlock(&sound_lock);
+@@ -1559,12 +1568,90 @@
+ 	if (level == 4) {
+ 		say("sound: level 4: what iOS plays, through the port, a stream and the amplifiers, until the run ends\n");
+ 	} else {
+-		say("sound: level %u: %s, for %u s\n", level, level == 1 ? (umi_profile ? "UMI tertiary MI2S port (amps untouched)" : "the speakers' TDM port") : level == 2 ?
++		say("sound: level %u: %s, for %u s\n", level, level == 1 ? "the MI2S pins and their bit clock, nothing else" : level == 2 ?
+ 		    "the port and a stream with a test tone, the amplifiers off" :
+-		    (umi_profile ? "the port, stream and protection DSP, with output disabled" :
+-		    "the port, a stream with a test tone, and the amplifiers"), seconds);
++		    "the port, a stream with a test tone, and the amplifiers", seconds);
+ 	}
+-	if (level >= 3 && !umi_profile) {
++	if (level == 1) {
++		/* ask the DSP which services it has and what numbers they answer to -- no AFE message,
++		 * so this cannot fault: it is the question the sound path needs answered first */
++		extern void hakios_adsp_dump_services(void);
++		hakios_tl("sound: level 1 -- asking the DSP for its service list\n");
++		hakios_adsp_dump_services();
++		hakios_tl("sound: level 1 -- the list is above; nothing was sent to AFE\n");
++		ok = true;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	if (level == 6) {
++		hakios_tl("sound: level 6 -- the port's configuration and its start, without the clock request\n");
++		bool started_ok = afe_on_no_clock();
++		hakios_tl("sound: level 6 -- result %s\n", started_ok ? "port running" : "not running");
++		if (started_ok) {
++			uint32_t t[4], z[4];
++			for (unsigned i = 0; i < 4; i++) {
++				z[i] = 0;
++			}
++			sleep_ms(50);
++			pin_activity(133, "gpio133 (bit clock)", &t[0], &z[0]);
++			pin_activity(135, "gpio135 (frame sync)", &t[1], &z[1]);
++			hakios_tl("sound: level 6 -- pin edges: gpio133 %u, gpio135 %u (bit clock %s)\n", t[0], t[1],
++			    t[0] > 100 ? "RUNNING" : "silent");
++		}
++		ok = started_ok;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	if (level == 8) {
++		hakios_tl("sound: level 8 -- the port first, then the clock ids\n");
++		bool port = afe_on_no_clock();
++		hakios_tl("sound: level 8 -- port: %s\n", port ? "running" : "not running");
++		if (port) {
++			afe_clock_scan();
++			uint32_t edges = 0, ones = 0, fedges = 0, fones = 0;
++			sleep_ms(50);
++			pin_activity(133, "gpio133 (bit clock)", &edges, &ones);
++			pin_activity(135, "gpio135 (frame sync)", &fedges, &fones);
++			hakios_tl("sound: level 8 -- pin edges: gpio133 %u, gpio135 %u -> bit clock %s\n", edges, fedges,
++			    edges > 100 ? "RUNNING" : "silent");
++		}
++		ok = port;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	if (level == 7) {
++		hakios_tl("sound: level 7 -- the clock request with the corrected service header\n");
++		bool clk = afe_clock_only();
++		hakios_tl("sound: level 7 -- the DSP's clock answer: %s\n", clk ? "ACCEPTED" : "refused or no answer");
++		ok = clk;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	if (level == 11) {
++		hakios_tl("sound: level 11 -- walking the I2S interface fields\n");
++		afe_i2s_field_scan();
++		ok = true;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	if (level == 9) {
++		hakios_tl("sound: level 9 -- the port, then the clock through the port's own command\n");
++		bool port = afe_on_no_clock();
++		hakios_tl("sound: level 9 -- port: %s\n", port ? "running" : "not running");
++		if (port) {
++			afe_clock_scan_port();
++			uint32_t edges = 0, ones = 0, fedges = 0, fones = 0;
++			sleep_ms(50);
++			pin_activity(133, "gpio133 (bit clock)", &edges, &ones);
++			pin_activity(135, "gpio135 (frame sync)", &fedges, &fones);
++			hakios_tl("sound: level 9 -- pin edges: gpio133 %u, gpio135 %u -> bit clock %s\n", edges, fedges,
++			    edges > 100 ? "RUNNING" : "silent");
++		}
++		ok = port;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	if (0) {                     /* (lmi: no Awinic amplifier, so no profile: see hakios.tfa.c) */
+ 		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+ 		if (acf == NULL) {
+ 			say("sound: no /fw/aw882xx_acf.bin: put the phone's /vendor/etc/aw882xx_acf.bin into fw-audio/ and run SYSTEM=1 "
+@@ -1582,49 +1669,71 @@
+ 		ok = false;
+ 		hakios_adsp_apr_events(events);
+ 	}
+-	announce(umi_profile ? "UMI MI2S2 pins: GPIO133 SCK, GPIO135 WS, GPIO137 SD1" :
+-	    "the TDM pins (GPIO 97 to 100) to the interface, as Android's active state has them");
++	if (level == 10) {
++		/* the pins are already what Android leaves them (cfg 0x2c4 = mi2s0, 8 mA, output on,
++		 * clock idle high), so this level leaves them alone and only asks the DSP for the bit
++		 * clock -- the one thing the pins cannot do by themselves */
++		hakios_tl("sound: level 1 -- pins left as the firmware left them; asking the DSP for the clock\n");
++		bool clocked = afe_clock_only();
++		hakios_tl("sound: level 1 -- the DSP's clock answer: %s\n", clocked ? "accepted" : "refused or no answer");
++		sleep_ms(200);
++		{
++			uint32_t c1 = 0, c2 = 0;
++			pin_activity(133, "the bit clock (gpio133)", &c1, &(uint32_t){0});
++			hakios_tl("sound: level 1 -- %u edges on gpio138\n", c1);
++			(void)c2;
++		}
++		ok = true;
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
++	announce("PRI_MI2S's pins (GPIO 138 sck, 141 ws, 139 sd0, 140 sd1) to the interface, as the phone's pinctrl has them");
+ 	pins_on();
+-	if (!afe_on()) {
++	if (level == 1) {
++		/* control run: the sound thread starts, says so, and touches no hardware at all */
++		hakios_tl("sound: level 1 -- control run: the thread is up and nothing is written\n");
++		sleep_ms(seconds * 1000);
++		ok = true;
+ 		goto out;
+ 	}
+-	sleep_ms(20);
+-	pin_activity(umi_profile ? 133 : 97, "the bit clock", &changes, &ones);
+-	pin_activity(umi_profile ? 135 : 100, "the frame sync", &sync_changes, &sync_ones);
+-	say("sound: %s\n", changes > 100 && sync_changes > 4 ? "THE AUDIO CLOCK AND FRAME SYNC RUN at the pins" :
+-	    "THE PINS DO NOT SHOW A RUNNING AUDIO CLOCK");
+-	if (level == 1) {
++	if (level == 5) {
++		hakios_tl("sound: level 5 -- the four PRI_MI2S pins are muxed; nothing is asked of the DSP\n");
++		sleep_ms(20);
++		pin_activity(138, "the bit clock (gpio138)", &changes, &ones);
++		pin_activity(141, "the frame sync (gpio141)", &sync_changes, &sync_ones);
++		say("sound: %s (%u edges on the bit clock, %u on the frame sync)\n",
++		    changes > 100 && sync_changes > 4 ? "THE MI2S CLOCK AND FRAME SYNC RUN at the pins" :
++		    "THE PINS DO NOT SHOW A RUNNING MI2S CLOCK", changes, sync_changes);
+ 		sleep_ms(seconds * 1000);
+ 		ok = true;
+ 		goto out;
+ 	}
+-	if (!stream_on()) {
++	if (!afe_on()) {
+ 		goto out;
+ 	}
+-	if (umi_profile && level == 3) {
+-		announce("UMI protected speaker test: OTP trims, board limits, firmware and a capped one-second tone");
+-		if (!umi_speaker_prepare() || !umi_speaker_start()) goto out;
+-		say("sound: UMI QUIET TONE NOW: one second, protected output at -40 dB digital\n");
+-		ok = play(1000, true);
++	/* the pins once more, now that the interface's clock is running: the mux is applied again in
++	 * case the block only drives them after the clock exists */
++	pins_on();
++	sleep_ms(20);
++	pin_activity(138, "the bit clock (gpio138)", &changes, &ones);
++	pin_activity(141, "the frame sync (gpio141)", &sync_changes, &sync_ones);
++	say("sound: %s (%u edges on the bit clock, %u on the frame sync)\n",
++	    changes > 100 && sync_changes > 4 ? "THE MI2S CLOCK AND FRAME SYNC RUN at the pins" :
++	    "THE PINS DO NOT SHOW A RUNNING MI2S CLOCK", changes, sync_changes);
++	if (!stream_on()) {
+ 		goto out;
+ 	}
+ 	if (level == 4) {
+ 		thread_t feeder;
+ 
+-		announce(umi_profile ? "UMI CS35L41 protection, powered down until iOS plays" :
+-		    "the amplifiers, set up from Android's Music profile, powered down until iOS plays");
+-		if (umi_profile) {
+-			if (!umi_speaker_prepare()) goto out;
+-			uint32_t requested_below;
+-			if (umi_speaker_calibrated() && !PE_parse_boot_argn("sound_below", &requested_below, sizeof(requested_below))) {
+-				below = 12 * 8;
+-				say("sound: both per-unit calibrations loaded: playback ceiling -12 dB (18 dB above bring-up)\n");
+-			}
+-		} else {
+-			if (!hakios_speaker_prepare(acf, acf_size)) goto out;
+-			hakios_adsp_fw_free(acf, acf_size);
+-			acf = NULL;
++		/* lmi's amplifier is the TFA9874: re-engage & clear sticky clock flags now that ADSP 3.072 MHz BCK is running */
++		{
++			extern void hakios_tfa_engage(const char *);
++			hakios_tfa_engage("port+clock running");
+ 		}
++		announce("the amplifier is the TFA9874, engaged with BCK running; iOS's sound goes to the port");
++		hakios_adsp_fw_free(acf, acf_size);
++		acf = NULL;
+ 		feeder_runs = true;
+ 		if (kernel_thread_start(feeder_thread, NULL, &feeder) != KERN_SUCCESS) {
+ 			feeder_runs = false;
+@@ -1646,7 +1755,9 @@
+ 		watch();
+ 		thread_terminate(current_thread());
+ 	}
+-	if (level >= 3) {
++	/* (lmi's amplifier is the TFA9874, brought up at boot by tfa_probe: the Awinic profile and
++	 * its volume control are not used here, so levels 3 and 4 play what the DSP sends as it is) */
++	if (level >= 3 && 0) {
+ 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
+ 		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
+ 		if (!hakios_speaker_prepare(acf, acf_size) || !hakios_speaker_start()) {
+@@ -1654,18 +1765,40 @@
+ 		}
+ 	}
+ 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
+-	if (level >= 3 && !hakios_speaker_volume(below, 50)) {
++	if (0 && !hakios_speaker_volume(below, 50)) {
+ 		goto out;
+ 	}
+ 	if (level >= 3) {
+ 		say("sound: THE TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS, both speakers, %u.%03u dB under Android's level\n",
+ 		    seconds, below / 8, below % 8 * 125);
+ 	}
++	if (level == 4) {
++		extern void hakios_tfa_report(const char *);
++		hakios_tfa_report("the port is running, iOS is playing");
++	}
+ 	say_when("the tone begins");
+ 	ok = play(seconds * 1000, level >= 3);
+ 	say_when("the tone has ended");
+ 	space_faults();
+ out:
++	if (level == 1) {
++		/* read-only: the four MI2S pins' configuration at both candidate bases, nothing written */
++		static const unsigned pins4[4] = { 138, 141, 139, 140 };
++		hakios_tl("sound: bisect -- reading the MI2S pins only\n");
++		for (unsigned i = 0; i < 4; i++) {
++			hakios_tl("sound:   pin %u WEST(%#x) cfg %#x io %#x\n", pins4[i], 0x0f100000u,
++			    get(&tlmm, "west", GPIO_CFG(pins4[i])), get(&tlmm, "west", GPIO_IO(pins4[i])));
++		}
++		{
++			struct block north = { "pin controller (NORTH)", 0x0f900000, 0x100000 };
++			for (unsigned i = 0; i < 4; i++) {
++				hakios_tl("sound:   pin %u NORTH(%#x) cfg %#x io %#x\n", pins4[i], 0x0f900000u,
++				    get(&north, "north", GPIO_CFG(pins4[i])), get(&north, "north", GPIO_IO(pins4[i])));
++			}
++		}
++		lck_mtx_unlock(&sound_lock);
++		thread_terminate(current_thread());
++	}
+ 	if (acf != NULL) {
+ 		hakios_adsp_fw_free(acf, acf_size);
+ 	}
+@@ -1683,37 +1816,27 @@
+ 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
+-	uint32_t umi = 0;
+-	umi_profile = PE_parse_boot_argn("adsp_umi", &umi, sizeof(umi)) && umi == 1;
+-	if (umi_profile) {
+-		/* UMI media can already reach full-scale PCM. Redwood's fixed +12 dB
+-		 * bring-up compensation drives the limiter throughout music playback. */
+-		gain = 0;
+-		if (level > 4) {
+-			say("sound: UMI supports sound levels 1 through 4\n");
+-			return;
+-		}
+-		active_port = 0x1004;
+-		tdm_pins = umi_pins;
+-		pin_count = sizeof(umi_pins) / sizeof(umi_pins[0]);
+-	}
+-	if (level > 4) {
+-		level = 4;
++	if (level > 11) {
++		level = 11;
+ 	}
+ 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
+ 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+-	if (below > 2048) below = 2048;
+ 	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
+ 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
+ 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
+ 	if (gain > HAKIOS_GUARD_MAX_GAIN) {
+ 		gain = HAKIOS_GUARD_MAX_GAIN;
+ 	}
++	hakios_tl("sound: dsp_up: level=%u seconds=%u below=%u gain=%u -- parsed\n", level, seconds, below, gain);
++	/* (bisect step 2 passed: the guard is harmless. Step 3 starts the thread and has it
++	 * return at once, so a run that resets now puts the fault in the thread's own body.) */
+ 	hakios_guard_configure(true, gain);
+-	if (level >= 2 && level <= 3 && seconds > 3) {
+-		seconds = 3;            /* the test tone: three seconds at most */
++	hakios_tl("sound: dsp_up: the guard is configured\n");
++	if (level == 2 && seconds > 3) {
++		seconds = 3;            /* level 2's test tone: three seconds at most (level 3 keeps sound_secs) */
+ 	}
+ 	running = true;
++	hakios_tl("sound: dsp_up: starting the sound thread\n");
+ 	if (kernel_thread_start(sound_thread, NULL, &thread) != KERN_SUCCESS) {
+ 		running = false;
+ 		say("sound: no thread\n");
+@@ -1733,6 +1856,5 @@
+ void
+ hakios_sound_quiesce(void)
+ {
+-	if (umi_profile) umi_speaker_quiesce();
+-	else hakios_speaker_quiesce();
++	hakios_speaker_quiesce();
+ }

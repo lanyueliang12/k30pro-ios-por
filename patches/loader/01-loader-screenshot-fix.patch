@@ -1,0 +1,106 @@
+--- /var/tmp/base_loader.c	2026-11-30 01:48:16.300708472 +0800
++++ /var/tmp/clean_loader.c	2026-11-30 02:44:18.536139652 +0800
+@@ -4001,12 +4001,35 @@
+ 	/* static: a long transfer is many short waits, and the watchdog must be fed across them */
+ 	static uint64_t last_pet;
+ 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
++	uint64_t entered = began;               /* the whole call's budget, block work included */
+ 
+ 	for (;;) {
+ 		uint32_t msg = UsbDeviceEventNoEvent;
+ 		uint64_t size = 0;
+ 		usb_device_event_data data;
+ 
++		/*
++		 * A kernel on the other core has its storage requests answered only by the
++		 * watch loop, and that loop is not running while this function waits for the
++		 * host to take a transfer. A screenshot is 10 MB of USB: without this, every
++		 * UFS read the kernel makes in those seconds waits for the whole transfer, and
++		 * the kernel gives up on the disk -- or, with the display mid-read, the phone
++		 * comes down. block_poll() only looks at the shared mailbox and the block
++		 * protocol; it touches nothing here.
++		 *
++		 * Time spent serving the kernel is not a stalled host, so the idle clock is
++		 * restarted when a request was answered. A hard cap still applies: a host that
++		 * went away while the kernel keeps hammering the disk must not pin this core.
++		 */
++		if (running_live != NULL && block_enabled) {
++			uint32_t answered_before = block_shared.answer.answered;
++
++			block_poll();
++			if (block_shared.answer.answered != answered_before) {
++				began = READ_SYSREG(CNTVCT_EL0);
++			}
++		}
++
+ 		lmi_usb_mark(18,0x000000ff);
+ 		USB->handle_event(&msg, &size, &data);
+ 		lmi_usb_mark(19,0x0000ffff);
+@@ -4014,8 +4037,13 @@
+ 			usb_connected = (data.device_state == UsbDeviceStateConnected);
+ 			return -1;
+ 		}
+-		/* with a kernel running, a host that went away must not keep this core from watching it */
+-		if (running_live != NULL && READ_SYSREG(CNTVCT_EL0) - began > 3 * freq) {
++		/*
++		 * With a kernel running, a host that went away must not keep this core from
++		 * watching it: three seconds without a host event or a disk request ends the
++		 * call, and a hard cap ends it whatever the kernel is doing.
++		 */
++		if (running_live != NULL &&
++		    (READ_SYSREG(CNTVCT_EL0) - began > 3 * freq || READ_SYSREG(CNTVCT_EL0) - entered > 30 * freq)) {
+ 			return -1;
+ 		}
+ 		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
+@@ -4670,15 +4698,47 @@
+ 			}
+ 		} else if (starts_with(cmd, "upload")) {
+ 			uint64_t sent = 0;
++			int shortfall = 0;
++			/*
++			 * The framebuffer is read straight out of the panel's memory here. Take it in
++			 * short pieces when that is what is being sent, so each burst against it is a
++			 * quarter of a megabyte and the kernel's disk requests (served inside usb_wait)
++			 * get in between them; anything else (the log) goes a megabyte at a time.
++			 */
++			uint64_t chunk_max = staged_data == (const char *)(uintptr_t)SCREEN.base ? 256 * 1024 : USB_CHUNK;
++
+ 			fb_reply_data(staged_len);
+ 			while (sent < staged_len) {
+-				uint64_t chunk = staged_len - sent > USB_CHUNK ? USB_CHUNK : staged_len - sent;
+-				if (usb_tx((const uint8_t *)staged_data + sent, chunk) < 0) {
++				uint64_t chunk = staged_len - sent > chunk_max ? chunk_max : staged_len - sent;
++				int64_t n = -1;
++
++				/*
++				 * A chunk can come back short for reasons that have nothing to do with
++				 * the host (this core was away serving the kernel's disk): ask again
++				 * rather than handing the host a truncated transfer, which it would
++				 * read as the rest of its file. A cable that went away is not retried:
++				 * usb_connected says so and the transfer ends.
++				 */
++				for (int attempt = 0; attempt < 3 && n < 0 && usb_connected; attempt++) {
++					n = usb_tx((const uint8_t *)staged_data + sent, chunk);
++				}
++				if (n <= 0) {
++					shortfall = 1;
+ 					break;
+ 				}
+-				sent += chunk;
++				sent += (uint64_t)n;
++			}
++			if (shortfall) {
++				/*
++				 * The host is still reading `staged_len` bytes and this side has fewer to
++				 * give it: anything said now (OKAY included) would be taken as the rest of
++				 * its file. Say it in the loader's log and say nothing on the wire; the
++				 * host's own transfer times out and reports the failure.
++				 */
++				print("usb: upload stopped at %d of %d bytes\n", sent, staged_len);
++			} else {
++				fb_reply("OKAY", "");
+ 			}
+-			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "oem screenshot")) {
+ 			/* stage the raw framebuffer; "getvar screen" gives its geometry */
+ 			if (SCREEN.base == 0) {

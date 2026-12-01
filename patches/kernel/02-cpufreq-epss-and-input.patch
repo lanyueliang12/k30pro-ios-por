@@ -1,0 +1,624 @@
+--- a/bsd/dev/hakios.cpufreq.c
++++ b/bsd/dev/hakios.cpufreq.c
+@@ -17,14 +17,17 @@
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <machine/machine_routines.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
++#include <sys/hakios.display.h>
+ #include <sys/hakios.input.h>
+-#include <sys/hakios.board.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void loader_log_putc(char c);
+ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+@@ -55,7 +58,7 @@
+ 	}
+ }
+ 
+-#define EPSS_PHYS               hakios_board_addr("epss", 0x18591000UL)    /* three groups ("domains") of 0x1000: small cores, big, biggest */
++#define EPSS_PHYS               0x18591000UL    /* three groups ("domains") of 0x1000: small cores, big, biggest */
+ #define EPSS_DOMAIN_SIZE        0x1000UL
+ #define EPSS_DOMAINS            3
+ #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
+@@ -87,18 +90,63 @@
+ 	return core < 4 ? 0 : core < 7 ? 1 : 2;
+ }
+ 
+-/* each group's registers and the highest row of its table, once raised: for the thermal service's caps */
+-static vm_offset_t epss_base[EPSS_DOMAINS];
+-static int epss_top[EPSS_DOMAINS] = { -1, -1, -1 };
+-static uint32_t epss_khz[EPSS_DOMAINS][EPSS_TABLE_ROWS];
++struct cpufreq_domain_state {
++	vm_offset_t base;
++	uint32_t cores;
++	uint32_t rows;
++	uint32_t khz[EPSS_TABLE_ROWS];
++	uint32_t cur_row;
++	uint32_t low_row;
++	uint32_t on_idle_row;
++	uint32_t mid_row;
++	uint32_t boost_row;
++	uint32_t max_row;
++	uint32_t hold_ticks;
++};
++
++static struct cpufreq_domain_state cpufreq_domains[EPSS_DOMAINS];
++static uint32_t cpufreq_cpu_domain[MAX_CPUS];
++static uint32_t cpufreq_num_cpus;
++static volatile uint32_t cpufreq_gov_running;
++static volatile uint64_t cpufreq_last_input_ts;
++static int cpufreq_gov_chan;
++
++static uint32_t
++find_row_ge(uint32_t domain, uint32_t target_khz)
++{
++	const struct cpufreq_domain_state *d = &cpufreq_domains[domain];
++
++	for (uint32_t r = 0; r <= d->max_row; r++) {
++		if (d->khz[r] >= target_khz) {
++			return r;
++		}
++	}
++	return d->max_row;
++}
++
++static void
++set_domain_row(uint32_t domain, uint32_t row)
++{
++	struct cpufreq_domain_state *d = &cpufreq_domains[domain];
++
++	if (d->base == 0 || row > d->max_row || row == d->cur_row) {
++		return;
++	}
++	*(volatile uint32_t *)(d->base + EPSS_PERF_STATE) = row;
++	d->cur_row = row;
++}
+ 
+ static void
+ raise_domain(uint32_t domain, uint32_t cores)
+ {
++	struct cpufreq_domain_state *d = &cpufreq_domains[domain];
+ 	uint32_t top = 0, top_khz = 0, was;
+ 	vm_offset_t base;
+ 
+ 	base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
++	d->base = base;
++	d->cores = cores;
++	d->rows = 0;
+ 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
+ 		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
+ 		uint32_t khz = (entry >> 30) ? XO_KHZ * (entry & 0xff) : ALTERNATE_KHZ;
+@@ -106,53 +154,157 @@
+ 		if (row > 0 && khz <= top_khz) {
+ 			break;                  /* the table ends by repeating its last row */
+ 		}
++		d->khz[row] = khz;
++		d->rows = row + 1;
+ 		top = row;
+ 		top_khz = khz;
+-		epss_khz[domain][row] = khz;
+ 	}
+-	epss_base[domain] = base;
+-	epss_top[domain] = (int)top;
++	d->max_row = top;
+ 	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
+ 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
++	d->cur_row = top;
+ 	delay_for_interval(20, NSEC_PER_MSEC);
++	if (domain == 0) {
++		d->low_row = find_row_ge(0, 550000);
++		d->on_idle_row = find_row_ge(0, 900000);
++		d->mid_row = find_row_ge(0, 1350000);
++		d->boost_row = d->max_row;
++	} else if (domain == 1) {
++		d->low_row = 0;
++		d->on_idle_row = 0;
++		d->mid_row = find_row_ge(1, 1500000);
++		d->boost_row = find_row_ge(1, 1800000);
++	} else {
++		d->low_row = 0;
++		d->on_idle_row = 0;
++		d->mid_row = find_row_ge(2, 1650000);
++		d->boost_row = find_row_ge(2, 2000000);
++	}
+ 	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
+ 	    top_khz / 1000);
+ }
+ 
+-/*
+- * For the thermal service (bsd/dev/hakios.thermal.c): the highest row of a group's table (-1 when the
+- * group was not raised -- none of our cores in it, or cpufreq=0), how fast a row is, and a cap: the
+- * row the group is to run at, never above its top. One register write, as raising it was; EPSS moves
+- * the clock and the voltage by itself.
+- */
+-int
+-hakios_cpufreq_top(uint32_t domain)
++void
++hakios_cpufreq_note_input(uint32_t type)
+ {
+-	return domain < EPSS_DOMAINS ? epss_top[domain] : -1;
++	if (type != HAKIOS_TOUCH_DOWN && type != HAKIOS_TOUCH_MOVE && type != HAKIOS_BUTTON_DOWN) {
++		return;
++	}
++	os_atomic_store(&cpufreq_last_input_ts, mach_absolute_time(), relaxed);
++	if ((type == HAKIOS_TOUCH_DOWN || type == HAKIOS_BUTTON_DOWN) &&
++	    os_atomic_load(&cpufreq_gov_running, relaxed)) {
++		wakeup(&cpufreq_gov_chan);
++	}
+ }
+ 
+-uint32_t
+-hakios_cpufreq_khz(uint32_t domain, int row)
++void
++hakios_cpufreq_note_wake(void)
+ {
+-	if (domain >= EPSS_DOMAINS || row < 0 || row > epss_top[domain]) {
+-		return 0;
++	os_atomic_store(&cpufreq_last_input_ts, mach_absolute_time(), relaxed);
++	if (os_atomic_load(&cpufreq_gov_running, relaxed)) {
++		wakeup(&cpufreq_gov_chan);
+ 	}
+-	return epss_khz[domain][row];
+ }
+ 
+-void
+-hakios_cpufreq_cap(uint32_t domain, int row)
++static void
++cpufreq_gov_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	if (domain >= EPSS_DOMAINS || epss_top[domain] < 0) {
+-		return;
++	uint64_t idle_prev[MAX_CPUS] = { 0 }, then, boost_window_ticks;
++	unsigned gov_logs = 0;
++
++	/* Keep full clock speed for the first 15s while iOS userland and Wi-Fi initialize. */
++	delay_for_interval(15000, NSEC_PER_MSEC);
++	nanoseconds_to_absolutetime(800ULL * NSEC_PER_MSEC, &boost_window_ticks);
++	then = mach_absolute_time();
++	for (uint32_t i = 0; i < cpufreq_num_cpus; i++) {
++		(void)ml_cpu_idle_time((int)i, &idle_prev[i]);
+ 	}
+-	if (row < 0) {
+-		row = 0;
++	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
++		if (cpufreq_domains[d].cores == 0) {
++			continue;
++		}
++		tell("cpufreq: gov active group %u: low=%u on_idle=%u mid=%u boost=%u max=%u MHz\n", d,
++		    cpufreq_domains[d].khz[cpufreq_domains[d].low_row] / 1000,
++		    cpufreq_domains[d].khz[cpufreq_domains[d].on_idle_row] / 1000,
++		    cpufreq_domains[d].khz[cpufreq_domains[d].mid_row] / 1000,
++		    cpufreq_domains[d].khz[cpufreq_domains[d].boost_row] / 1000,
++		    cpufreq_domains[d].khz[cpufreq_domains[d].max_row] / 1000);
+ 	}
+-	if (row > epss_top[domain]) {
+-		row = epss_top[domain];
++	os_atomic_store(&cpufreq_gov_running, 1u, release);
++
++	for (;;) {
++		uint64_t poll_ms = hakios_display_is_active() ? 50ULL : 250ULL;
++		uint64_t deadline, now, dt, last_in;
++		uint32_t max_busy[EPSS_DOMAINS] = { 0, 0, 0 };
++		int disp_on, touch_boost, changed = 0;
++
++		clock_interval_to_deadline((uint32_t)poll_ms, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&cpufreq_gov_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++
++		now = mach_absolute_time();
++		dt = now > then ? now - then : 1;
++		then = now;
++		for (uint32_t i = 0; i < cpufreq_num_cpus; i++) {
++			uint64_t idle = 0, didle, busy, pct;
++			uint32_t d = cpufreq_cpu_domain[i];
++
++			if (!ml_cpu_idle_time((int)i, &idle)) {
++				continue;
++			}
++			didle = idle >= idle_prev[i] ? idle - idle_prev[i] : 0;
++			idle_prev[i] = idle;
++			busy = dt > didle ? dt - didle : 0;
++			pct = 100ULL * busy / dt;
++			if ((uint32_t)pct > max_busy[d]) {
++				max_busy[d] = (uint32_t)pct;
++			}
++		}
++		disp_on = hakios_display_is_active();
++		last_in = os_atomic_load(&cpufreq_last_input_ts, relaxed);
++		touch_boost = disp_on && last_in != 0 && (now - last_in) < boost_window_ticks;
++
++		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
++			struct cpufreq_domain_state *ds = &cpufreq_domains[d];
++			uint32_t target;
++
++			if (ds->cores == 0) {
++				continue;
++			}
++			if (!disp_on) {
++				target = max_busy[d] >= 60u ? ds->max_row :
++				    max_busy[d] >= 30u ? ds->mid_row : ds->low_row;
++			} else {
++				target = touch_boost ? ds->boost_row : ds->on_idle_row;
++				if (max_busy[d] >= 55u) {
++					target = ds->max_row;
++				} else if (max_busy[d] >= 25u && ds->mid_row > target) {
++					target = ds->mid_row;
++				}
++			}
++			if (target > ds->cur_row) {
++				set_domain_row(d, target);
++				ds->hold_ticks = disp_on ? 12u : 3u;
++				changed = 1;
++			} else if (target < ds->cur_row) {
++				if (ds->hold_ticks > 0) {
++					ds->hold_ticks--;
++				} else {
++					set_domain_row(d, target);
++					changed = 1;
++				}
++			}
++		}
++		if (changed && gov_logs < 16) {
++			gov_logs++;
++			tell("cpufreq: gov disp=%d boost=%d -> %u/%u/%u MHz (busy %u/%u/%u%%)\n",
++			    disp_on, touch_boost,
++			    cpufreq_domains[0].khz[cpufreq_domains[0].cur_row] / 1000,
++			    cpufreq_domains[1].khz[cpufreq_domains[1].cur_row] / 1000,
++			    cpufreq_domains[2].khz[cpufreq_domains[2].cur_row] / 1000,
++			    max_busy[0], max_busy[1], max_busy[2]);
++		}
+ 	}
+-	*(volatile uint32_t *)(epss_base[domain] + EPSS_PERF_STATE) = (uint32_t)row;
+ }
+ 
+ /*
+@@ -351,7 +503,7 @@
+  * left, with what is needed to vote for bandwidth on them -- only read. (membench=2 says the cores
+  * together get no more from memory than one alone: 12 GB/s; nobody here votes for more.)
+  */
+-#define CMD_DB_PHYS             hakios_board_addr("cmd_db", 0x80860000UL)
++#define CMD_DB_PHYS             0x80860000UL
+ #define CMD_DB_SIZE             0x20000UL
+ #define CMD_DB_BCM              5               /* the kind of resource in a slave's id: bus clock managers */
+ 
+@@ -390,8 +542,13 @@
+ ddr_look(void)
+ {
+ 	/* (memory, not registers: mapped so that reads of any size and alignment are allowed) */
+-	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
++	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, 0);
+ 
++	/* the mapping can fail and answer 0: reading db->magic through it is a data abort */
++	if (db == NULL) {
++		tell("ddr: no command database (the mapping failed)\n");
++		return;
++	}
+ 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
+ 		tell("ddr: no command database\n");
+ 		return;
+@@ -425,7 +582,7 @@
+  * each (sc7280's qcom,tcs-config): every command with an address, and which of them go to the BCMs
+  * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
+  */
+-#define RSC_PHYS                hakios_board_addr("rsc", 0x18220000UL)
++#define RSC_PHYS                0x18220000UL
+ #define RSC_SIZE                0x10000UL
+ #define RSC_TCS(n, reg)         (0xd00 + 0x2a0 * (n) + (reg))
+ #define RSC_TCS_COUNT           9
+@@ -485,7 +642,7 @@
+ static uint32_t
+ cmd_db_address(const char *name)
+ {
+-	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
++	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, 0);
+ 	char id[8] = { 0 };
+ 
+ 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
+@@ -616,12 +773,27 @@
+ 	} else if (enabled == 2 && cpufreq_wanted()) {
+ 		ddr_raise();
+ 	}
++	/*
++	 * On unless asked off.
++	 *
++	 * This needed cpufreq=1 on the command line, and the loader that runs on this
++	 * phone carries its own line -- written into its image, replacing whatever the
++	 * payload asks for -- which does not have it. The eight cores were therefore
++	 * left at whatever frequency the firmware set (the lowest row of the EPSS
++	 * table), and every frame the window server composed ran there: the machine
++	 * spends its time in the two slow clusters and the screen stops moving while
++	 * the touch driver, on its own thread, still answers. cpufreq=0 still turns it
++	 * off.
++	 */
+ 	enabled = 0;
+-	if (!PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled)) || !enabled) {
++	if (PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled)) && enabled == 0) {
+ 		return;
+ 	}
+-	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+-		cores[domain_of(topology->cpus[i].phys_id)]++;
++	cpufreq_num_cpus = MIN(topology->num_cpus, MAX_CPUS);
++	for (unsigned int i = 0; i < cpufreq_num_cpus; i++) {
++		uint32_t d = domain_of(topology->cpus[i].phys_id);
++		cpufreq_cpu_domain[i] = d;
++		cores[d]++;
+ 	}
+ 	/* (whichever core this thread happens to be on, and stays on or not: it only goes to the log) */
+ 	here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
+@@ -632,7 +804,7 @@
+ 		}
+ 	}
+ 	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
+-	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */
++	/* Dynamic EPSS governor is on unless cpufreq=1 (static max) or membench is requested. */
+ 	PE_parse_boot_argn("membench", &membench, sizeof(membench));
+ 	if (membench == 1) {
+ 		memory_bench();
+@@ -642,5 +814,11 @@
+ 		if (kernel_thread_start(bench_all, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+ 		}
++	} else if (enabled != 1) {
++		thread_t gov_thread;
++
++		if (kernel_thread_start(cpufreq_gov_thread, NULL, &gov_thread) == KERN_SUCCESS) {
++			thread_deallocate(gov_thread);
++		}
+ 	}
+ }
+--- a/bsd/dev/hakios.input.c
++++ b/bsd/dev/hakios.input.c
+@@ -14,6 +14,25 @@
+ #include <sys/uio.h>
+ #include <pexpert/pexpert.h>
+ 
++/*
++ * How many times userland touched the device.
++ *
++ * A bar drawn once at the moment of open is gone before anybody looks: the
++ * window server repaints the panel every frame. The touch polling loop redraws
++ * these numbers instead, which is why they are counters.
++ */
++volatile uint32_t hakios_touch_opens;
++volatile uint32_t hakios_touch_reads;
++/*
++ * What the injected library says about itself.
++ *
++ * The library cannot draw, and its own log goes to a console that is off. It can
++ * however write a record to this device, and touch_write() below turns that into
++ * a number the polling loop puts on the panel -- which is the only way to see how
++ * far the HID side got.
++ */
++volatile uint32_t hakios_inject_progress;
++
+ #define TOUCH_QUEUE     512             /* records; a power of two */
+ 
+ /*
+@@ -70,6 +89,7 @@
+ #define EXIT_HOLD_MS    1500
+ 
+ extern void loader_return(void);
++extern void loader_return_now(void);
+ 
+ static thread_call_t exit_call;
+ static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
+@@ -78,8 +98,8 @@
+ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
+-	hakios_adreno_stop();
+-	loader_return();
++	/* (loader_return() itself hangs on this port: see loader_return_now) */
++	loader_return_now();
+ }
+ 
+ /* With touch_lock held. */
+@@ -132,6 +152,9 @@
+ 	}
+ 	lck_mtx_unlock(&touch_lock);
+ 	wakeup(&touch_queue);
++	if (from_driver) {
++		hakios_cpufreq_note_input(type);
++	}
+ }
+ 
+ void
+@@ -143,6 +166,8 @@
+ static int
+ touch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
++	/* something in userland opened the touch device */
++	hakios_touch_opens++;
+ 	return 0;
+ }
+ 
+@@ -188,6 +213,10 @@
+ 		moved++;
+ 	}
+ 	lck_mtx_unlock(&touch_lock);
++	if (moved) {
++		/* a sample left the kernel for userland */
++		hakios_touch_reads++;
++	}
+ 	return moved ? 0 : error;
+ }
+ 
+@@ -202,10 +231,19 @@
+ 		if (error) {
+ 			break;
+ 		}
+-		if (t.type < HAKIOS_TOUCH_DOWN || t.type > HAKIOS_BUTTON_UP) {
+-			return EINVAL;
++		/*
++		 * A record whose finger is 0xFFFF is not a finger: it is the injected
++		 * library reporting a stage, so that its progress can be drawn even
++		 * though it cannot reach the panel itself. Its type is DOWN so it passes
++		 * the check above, and it must not be posted as a real touch -- a finger
++		 * 0xFFFF would be dropped by the queue's own bounds check, but saying so
++		 * here keeps the intent clear.
++		 */
++		if (t.finger == 0xFFFF) {
++			hakios_inject_progress = t.x;
++		} else {
++			touch_post(t.type, t.finger, t.x, t.y, false);
+ 		}
+-		touch_post(t.type, t.finger, t.x, t.y, false);
+ 	}
+ 	return error;
+ }
+@@ -217,29 +255,145 @@
+ };
+ 
+ extern void umi_touch_init(void);
++/* the published lmi FT3518 driver (bsd/dev/lmi-touch.c) */
++void lmi_touch_thread(void *unused, int result);
++
+ extern void umi_keys_init(void);
+ 
++/* Where the boot's seconds go: each platform device is marked with the millisecond it
++ * was reached, so one run shows which bring-up holds the others up. */
++static uint64_t boot_mark_last;
++
++/*
++ * The counter values osfmk/arm/arm_init.c reads at the first line of kernel C code.
++ * They are what separates "the kernel took this long" from "this long had already
++ * passed when the kernel was entered": CNTVCT counts from the phone's reset, so the
++ * counter at arm_init() minus the counter the loader prints before the jump is the
++ * loader's share, and the rest of the 25 seconds is the firmware's and the USB work's.
++ */
++uint64_t hakios_boot_entry_ticks;
++uint64_t hakios_boot_cntfrq_hz;
++
++static void
++boot_mark(const char *what)
++{
++	uint64_t now = 0;
++	/*
++	 * hakios_tl, not printf: the console drawing is off by the time this runs, and
++	 * printf then records only to the kernel message buffer, which a log run never
++	 * sees. hakios_tl writes straight through to the loader's log.
++	 */
++	extern void hakios_tl(const char *, ...) __printflike(1, 2);
++	uint64_t c = 0;
++
++	__asm__ volatile ("mrs %0, cntvct_el0" : "=r" (c));
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++	hakios_tl("hakios-boot: %s at %llu ms (+%llu ms); counter %llu ms\n", what,
++	    now / 1000000ULL, (now - boot_mark_last) / 1000000ULL,
++	    hakios_boot_cntfrq_hz ? c / (hakios_boot_cntfrq_hz / 1000) : 0ULL);
++	boot_mark_last = now;
++}
++
+ void
+ hakios_input_init(void)
+ {
+ 	int major = cdevsw_add(-1, &touch_cdevsw);
+ 
+-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
++	boot_mark("platform init begins");
++	if (hakios_boot_entry_ticks != 0 && hakios_boot_cntfrq_hz != 0) {
++		extern void hakios_tl(const char *, ...) __printflike(1, 2);
++
++		hakios_tl("hakios-boot: the kernel entered at %llu ms on the phone's counter "
++		    "(counter %llu, %llu Hz)\n",
++		    hakios_boot_entry_ticks / (hakios_boot_cntfrq_hz / 1000),
++		    hakios_boot_entry_ticks, hakios_boot_cntfrq_hz);
++	}
++
++	if (major < 0) {
+ 		printf("hakios-touch: cannot create the device\n");
++	} else {
++		void *node = devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT,
++		    GID_WHEEL, 0666, "hakios-touch");
++
++		if (node == NULL) {
++			printf("hakios-touch: cannot create the device\n");
++		} else if (devfs_make_link(node, "redwood-touch") != 0) {
++			/*
++			 * The published lmi library opens /dev/redwood-touch
++			 * (redwood_input.h), while this kernel names the device
++			 * /dev/hakios-touch. Without this link the open fails and no sample
++			 * is ever read out of the queue. A link, not a second node: two
++			 * devfs_make_node() calls for the same dev_t put one device on the
++			 * namespace list twice and the walk that follows takes the machine
++			 * down.
++			 */
++			printf("redwood-touch: cannot link the device\n");
++		}
+ 	}
+ 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+ 	hakios_cpufreq_init();
+ 	hakios_virtio_input_init();
++	/*
++	 * The FT3518, by the published lmi driver.
++	 *
++	 * bsd/dev/lmi-touch.c is tools/lmi-touch.c from Fsasdddd/lmi-uefi-touch-gpu
++	 * with lmi-touch-shims.c supplying the kernel API it was written against. It
++	 * bit-bangs I2C on GPIO 36/37, drives reset on 38 and the board enable on 72,
++	 * and only posts samples once the chip has answered 0x5452. lmi_touch=6 is
++	 * the full sequence with event delivery.
++	 */
++	{
++		uint32_t lmi_touch_on = 0;
++
++		if (PE_parse_boot_argn("lmi_touch", &lmi_touch_on, sizeof(lmi_touch_on)) && lmi_touch_on) {
++			thread_t t;
++
++			if (kernel_thread_start((thread_continue_t)lmi_touch_thread, NULL, &t) == KERN_SUCCESS) {
++				thread_deallocate(t);
++			}
++		}
++	}
+ 	umi_touch_init();
+ 	umi_keys_init();
+-	hakios_goodix_init();
++	/*
++	 * goodix is off on lmi.
++	 *
++	 * That driver is written for the POCO X5 Pro: TLMM at 0x0f100000, the touch
++	 * controller behind GENI SE at 0x00a94000. lmi puts its pin controller
++	 * elsewhere and its serial engines at 0x98xxxx, so the bring-up walks into
++	 * memory that is not the chip and the run stops there -- the log's last line
++	 * is "goodix: map". The panel on this phone is a FT3518 and lmi_touch (above)
++	 * is its driver, so this one is simply not started.
++	 */
++	/* hakios_goodix_init(); */
++	boot_mark("touch device ready");
+ 	hakios_buttons_init();
++	boot_mark("buttons done");
+ 	hakios_battery_init();
++	boot_mark("battery done");
+ 	hakios_thermal_init();
++	boot_mark("thermal done");
+ 	hakios_ufs_init();
++	boot_mark("UFS done");
+ 	hakios_net_init();
++	boot_mark("net done");
+ 	hakios_adreno_init();
++	boot_mark("GPU done");
+ 	hakios_wifi_init();
++	boot_mark("wifi init returns");
+ 	hakios_adsp_init();
++	boot_mark("audio DSP init returns");
++	/*
++	 * The backlight service iOS looks for (iokit/Kernel/hakios.backlight.cpp): it is made here,
++	 * with the rest of the platform's devices, so that it is in the registry before the window
++	 * server and UserEventAgent begin to look for it.
++	 */
++	{
++		extern void HakiosBacklightStart(void);
++
++		HakiosBacklightStart();
++	}
++	boot_mark("backlight service up");
+ 	hakios_mpss_init();
++	boot_mark("modem init returns");
+ }

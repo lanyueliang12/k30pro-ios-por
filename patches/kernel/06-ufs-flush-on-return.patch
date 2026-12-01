@@ -1,0 +1,559 @@
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -42,6 +42,7 @@
+ extern void gic_v3_irq_cpu_shutdown(void);
+ #endif
+ 
++extern void hakios_tl(const char *, ...) __printflike(1, 2);
+ void loader_log_putc(char c);
+ void loader_return(void);
+ extern void hakios_adreno_quiesce(void);
+@@ -59,7 +60,8 @@
+ extern void hakios_camera_quiesce(void);
+ extern void hakios_mic_quiesce(void);
+ extern void hakios_ufs_quiesce(void);
+-extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
++extern void hakios_var_save_on_return(void);
++extern void hakios_ufs_flush_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
+ void loader_checkpoint(uint64_t n);
+ 
+ /* Also referenced from the early exception vector in start.s. */
+@@ -228,24 +230,44 @@
+  * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint.
+  * Returns only if no loader is listening.
+  */
++/*
++ * The step, as a number on the panel -- the only instrument that still reports once
++ * the processor has gone to the loader, because the screen keeps its last frame.
++ * Row 1600 is the exit's prologue; row 1700 is the jump itself.
++ */
++extern void hakios_blocks(uint32_t count, uint32_t row);
++#define LOADER_STEP(n)  hakios_blocks((n), 1600)
++#define LOADER_SUB(n)   hakios_blocks((n), 1700)
++
+ static void
+ loader_jump(uint64_t reason, uint64_t code)
+ {
++	LOADER_SUB(1);
+ #if ARM_PGSHIFT == 12
+ 	uint64_t stub = loader_stub_slot[1];
+ 	uint64_t tcr, t0sz;
+ 	uint32_t own_core = 0;
+ 
+ 	if (stub == 0 || loader_return_entered) {
++		LOADER_SUB(2);                  /* 2: nothing to jump to */
+ 		return;
+ 	}
++	LOADER_SUB(3);                          /* 3: there is a stub */
+ 
+ 	tcr = __builtin_arm_rsr64("TCR_EL1");
+ 	t0sz = tcr & 0x3f;
+ 	/* The TTBR0 walk must start at L1 (1 GB per entry) and reach the stub. */
+ 	if (t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {
++		/*
++		 * 15 on the second row: the guard refused the stub. That is a silent
++		 * return in the shipped code, and after psci_smp_stop_others() has already
++		 * taken seven processors away a silent return looks exactly like a hang --
++		 * frozen picture, the touch thread still answering on the one core left.
++		 */
++		LOADER_SUB(15);
+ 		return;
+ 	}
++	LOADER_SUB(4);                          /* 4: the guard accepted it */
+ 	loader_return_entered = true;
+ #if defined(GENERIC_GIC_V3_IRQ)
+ 	gic_v3_irq_quiesce();
+@@ -260,11 +282,13 @@
+ 		gic_v3_irq_cpu_shutdown();
+ 	}
+ #endif
++	LOADER_SUB(5);                          /* 5: interrupts quiesced */
+ 
+ 	loader_l1[stub >> 30] = static_kvtophys(loader_l2) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 	loader_l2[(stub >> 21) & 0x1ff] = (stub & ~0x1fffffULL) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_AP(AP_RWNA) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
++	LOADER_SUB(6);                          /* 6: the page tables for the stub are in */
+ 
+ 	/*
+ 	 * The stub turns the MMU off, and on real hardware dirty cache lines do
+@@ -273,6 +297,7 @@
+ 	for (uintptr_t p = (uintptr_t)loader_log & ~63UL; p < (uintptr_t)loader_log + loader_log_len; p += 64) {
+ 		__asm__ volatile ("dc cvac, %0" : : "r" (p));
+ 	}
++	LOADER_SUB(7);                          /* 7: the log is written back to RAM */
+ 	/* ... and a screen recording, and the note of where it is */
+ 	for (uintptr_t p = loader_recording[2] & ~63UL; p < loader_recording[2] + loader_recording[1]; p += 64) {
+ 		__asm__ volatile ("dc cvac, %0" : : "r" (p));
+@@ -285,6 +310,7 @@
+ 	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound));
+ 	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound + 16));
+ 	__asm__ volatile ("dsb sy");
++	LOADER_SUB(8);                          /* 8: recordings written back, barrier done */
+ 
+ 	register uint64_t r_ttbr0 __asm__("x0") = static_kvtophys(loader_l1);
+ 	register uint64_t r_log __asm__("x2") = static_kvtophys(loader_log);
+@@ -294,6 +320,7 @@
+ 	register uint64_t r_reason __asm__("x6") = reason;
+ 	register uint64_t r_code __asm__("x7") = code;
+ 
++	LOADER_SUB(9);                          /* 9: about to take "br x5" -- after this, no report */
+ 	__asm__ volatile (
+                 "msr DAIFSet, #0xf\n"
+                 "bic x4, x4, #0x80\n"           /* TCR_EL1.EPD0: allow TTBR0 walks */
+@@ -315,6 +342,49 @@
+ #endif /* ARM_PGSHIFT == 12 */
+ }
+ 
++/*
++ * The exit for a driver thread: exactly the jump the checkpoint path makes.
++ *
++ * loader_return() puts ten calls in front of that jump -- psci_smp_stop_others()
++ * and nine quiesce()s -- and one of them hangs on this port: a run that took any
++ * of the ways out that call it (the five fingers, loader_return_after, "oem
++ * stop") froze with its processor still in the kernel. loader_checkpoint(63),
++ * which does nothing but the jump, has always handed the log back. This is that
++ * jump, for callers that are not at a checkpoint: the log is put in order first,
++ * because a run long enough to wrap the ring leaves it in two pieces.
++ */
++static void
++loader_return_on_boot_cpu(void)
++{
++	loader_log_linearize();
++	loader_jump(2, loader_stub_slot[2]);
++}
++
++static void
++loader_return_cpu_call(void *arg)
++{
++	(void)arg;
++	loader_return_on_boot_cpu();
++}
++
++void
++loader_return(void);
++
++void
++loader_return_now(void)
++{
++	/*
++	 * Upstream's own way out, minus the GPU quiesce (see loader_return above).
++	 *
++	 * The two versions tried before this one did the jump alone -- first with no
++	 * prologue, then with psci_smp_stop_others() before it -- and every run that
++	 * took either froze. loader_return() is what thermal_stop, battguard and
++	 * "oem stop" use upstream, so it is the one sequence known to end a running
++	 * system; the only thing this port has to take out of it is the Adreno.
++	 */
++	loader_return();
++}
++
+ extern char *debug_buf_base, *debug_buf_ptr;
+ 
+ /* bsd/sys/msgbuf.h (not includable from osfmk) */
+@@ -360,9 +430,233 @@
+ 	}
+ }
+ 
++/*
++ * The step, as a number on the panel.
++ *
++ * The screen keeps its last frame once the processor has gone to the loader, so a
++ * count drawn before every step is the one instrument that still reports when the
++ * loader never answers: hakios_blocks() lights `count` of sixteen slots at `row`,
++ * a third of the way up from the bottom on this panel. A run that freezes showing
++ * six finished psci_smp_stop_others() and ufs/wifi/adsp/mpss, and hung in
++ * hakios_ddr_quiesce(). Twelve means the jump itself was taken.
++ */
++
++/*
++ * The log on the panel.
++ *
++ * Two rows of blocks said everything about the way out except what the log says: the
++ * exit's prologue completes (13), the jump is taken (9 on the jump's own row), and the
++ * loader's return stub is where the processor is lost -- after that nothing of this
++ * kernel can report anything at all. So this does not try to hand the processor back.
++ *
++ * The loader's fixed command line carries -v, which makes the kernel's text console
++ * the display (ba->video.v_display = 0); the window server paints over it once a
++ * desktop is up, but the console itself is alive and a STOPPED processor cannot
++ * repaint over what is printed after the others are gone. That is the channel used
++ * here: stop the other processors, print the lines worth reading, and stay.
++ */
++#define DUMP_MATCH 40
++#define DUMP_TAIL  28
++
++static int
++line_worth_printing(const char *line, uint32_t len)
++{
++	static const char *const want[] = {
++		"backlight", "panel DBV", "DCS level", "brightness", "AppleARMBacklight",
++		"display: UMI", "loader_return", "LMI_TOUCH_BUDGET", "battguard", "thermal",
++	};
++	for (unsigned k = 0; k < sizeof(want) / sizeof(want[0]); k++) {
++		uint32_t n = (uint32_t)__builtin_strlen(want[k]);
++		if (n > len) {
++			continue;
++		}
++		for (uint32_t i = 0; i + n <= len; i++) {
++			uint32_t j = 0;
++			while (j < n && line[i + j] == want[k][j]) {
++				j++;
++			}
++			if (j == n) {
++				return 1;
++			}
++		}
++	}
++	return 0;
++}
++
++static void
++reader_line(const char *line, uint32_t len)
++{
++	char buf[240];
++	uint32_t n = len < sizeof(buf) - 2 ? len : (uint32_t)sizeof(buf) - 2;
++
++	if (n != 0) {
++		__builtin_memcpy(buf, line, n);
++	}
++	buf[n] = '\n';
++	buf[n + 1] = 0;
++	printf("%s", buf);
++}
++
++static void
++loader_dump_log(void)
++{
++	uint32_t start = 0, hits = 0, total = 0;
++
++	loader_log_linearize();
++	printf("\n\n===== hakios: the log on the panel =====\n");
++	printf("log %u bytes; lines with backlight / DCS / touch budget / battery:\n\n", loader_log_len);
++	for (uint32_t i = 0; i <= loader_log_len; i++) {
++		if (i == loader_log_len || loader_log[i] == '\n') {
++			if (i > start && line_worth_printing(loader_log + start, i - start)) {
++				if (hits < DUMP_MATCH) {
++					reader_line(loader_log + start, i - start);
++					hits++;
++				}
++			}
++			total++;
++			start = i + 1;
++		}
++	}
++	printf("\n----- %u lines matched (%u shown); the last %u lines follow -----\n\n", hits, hits, DUMP_TAIL);
++
++	/* the tail, so a run whose filter matched nothing still says how far it got */
++	uint32_t skip = total > DUMP_TAIL ? total - DUMP_TAIL : 0;
++	start = 0;
++	total = 0;
++	for (uint32_t i = 0; i <= loader_log_len; i++) {
++		if (i == loader_log_len || loader_log[i] == '\n') {
++			if (i > start) {
++				if (total >= skip) {
++					reader_line(loader_log + start, i - start);
++				}
++				total++;
++			}
++			start = i + 1;
++		}
++	}
++	printf("\n===== end. the processor stays here; the panel keeps this =====\n");
++}
++
++
++/*
++ * The numbers, drawn where the panel can be read.
++ *
++ * printf() is not a channel here: the loader writes "serial=3" into the command line
++ * it builds, which sends the kernel's console to a UART this board does not have, so
++ * the text of loader_dump_log() went nowhere. The blocks hakios_blocks() draws do
++ * arrive -- vinfo.v_baseaddr is the glass -- so the answers are counted out instead:
++ * seven rows, each a number, six of them the brightness story.
++ */
++static int
++line_has(const char *line, uint32_t len, const char *want)
++{
++	uint32_t n = (uint32_t)__builtin_strlen(want);
++
++	for (uint32_t i = 0; i + n <= len; i++) {
++		uint32_t j = 0;
++
++		while (j < n && line[i + j] == want[j]) {
++			j++;
++		}
++		if (j == n) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* the first decimal number in the line, or -1 */
++static int
++line_number(const char *line, uint32_t len)
++{
++	uint32_t i = 0;
++	int v = 0;
++	int seen = 0;
++
++	while (i < len && (line[i] < '0' || line[i] > '9')) {
++		i++;
++	}
++	while (i < len && line[i] >= '0' && line[i] <= '9') {
++		v = v * 10 + (line[i] - '0');
++		if (v > 100000) {
++			v = 100000;
++		}
++		i++;
++		seen = 1;
++	}
++	return seen ? v : -1;
++}
++
++static void
++loader_panel_numbers(void)
++{
++	uint32_t start = 0, ok_writes = 0, skipped = 0, failed = 0, lines = 0;
++	int last_level = -1, last_bright = -1;
++
++	for (uint32_t i = 0; i <= loader_log_len; i++) {
++		if (i != loader_log_len && loader_log[i] != '\n') {
++			continue;
++		}
++		if (i > start) {
++			const char *l = loader_log + start;
++			uint32_t n = i - start;
++
++			lines++;
++			if (line_has(l, n, "DCS level")) {
++				int v = line_number(l, n);
++
++				if (line_has(l, n, "(ok)")) {
++					ok_writes++;
++					if (v >= 0) {
++						last_level = v;
++					}
++				} else {
++					skipped++;
++				}
++			}
++			if (line_has(l, n, "panel DBV") && line_has(l, n, "FAILED")) {
++				failed++;
++			}
++			if (line_has(l, n, "brightness")) {
++				int v = line_number(l, n);
++
++				if (v >= 0) {
++					last_bright = v;
++				}
++			}
++		}
++		start = i + 1;
++	}
++
++	/* 1760: successful DCS writes     1840: skipped     1920: panel DBV FAILED */
++	hakios_blocks(ok_writes > 15 ? 15 : ok_writes, 1760);
++	hakios_blocks(skipped > 15 ? 15 : skipped, 1840);
++	hakios_blocks(failed > 15 ? 15 : failed, 1920);
++	/*
++	 * 2000/2080/2160: the last level that was written, one digit of sixteen per row --
++	 * level = row2160 * 256 + row2080 * 16 + row2000. Read with the rows in that order.
++	 */
++	if (last_level < 0) {
++		hakios_blocks(15, 2000);
++		hakios_blocks(15, 2080);
++		hakios_blocks(15, 2160);
++	} else {
++		hakios_blocks((uint32_t)(last_level % 16), 2000);
++		hakios_blocks((uint32_t)((last_level / 16) % 16), 2080);
++		hakios_blocks((uint32_t)((last_level / 256) % 16), 2160);
++	}
++	/* 2240: the last brightness CoreBrightness asked for, high byte, and low byte */
++	if (last_bright < 0) {
++		hakios_blocks(15, 2240);
++	} else {
++		hakios_blocks((uint32_t)(last_bright % 16), 2240);
++	}
++}
++
+ void
+ loader_return(void)
+ {
++	LOADER_STEP(1);
+ #if defined(GENERIC_PSCI_SMP)
+ 	/*
+ 	 * With more than one processor: the others switch themselves off first, and the rest of
+@@ -371,22 +665,47 @@
+ 	 */
+ 	psci_smp_stop_others();
+ #endif
+-	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+-	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
++	LOADER_STEP(2);
++	/*
++	 * hakios_ufs_quiesce() is not called either, and for the same kind of reason as
++	 * the Adreno below: the loader's own first act after the return is
++	 * write_logs() -- find_log_partition(), then locate_handle_buffer() on the block
++	 * I/O and write_blocks(). A controller this kernel has re-arranged is the one
++	 * thing that can make the loader hang where the kernel can no longer be seen,
++	 * and the checkpoint, which always comes back, never calls this at all.
++	 */
++	LOADER_STEP(3);
++	/*
++	 * hakios_adreno_quiesce() is not called here: on this port it is what hangs, and
++	 * every way out that reached it froze with the panel on its last frame and the
++	 * loader dead -- the five fingers, the timer, "oem stop", thermal_stop,
++	 * battguard. Everything else below is upstream's own sequence, the one that
++	 * ends a running system on a device where it works: the other processors off,
++	 * the DSPs stopped, the memory-bandwidth vote released, then the jump.
++	 */
+ 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
++	LOADER_STEP(4);
+ 	hakios_adsp_quiesce();         /* nor the audio DSP */
++	LOADER_STEP(5);
+ 	hakios_mpss_quiesce();         /* nor the modem */
++	LOADER_STEP(6);
+ 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
++	LOADER_STEP(7);
+ 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
++	LOADER_STEP(8);
+ 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
++	LOADER_STEP(9);
+ 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
++	LOADER_STEP(10);
+ 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
++	LOADER_STEP(11);
+ 	/*
+ 	 * A panic's text is first collected in the panic buffer and only later
+ 	 * flushed to the console; if the console itself is what failed, that
+ 	 * never happens. Append the buffer so the loader gets it either way.
+ 	 */
+ 	loader_log_linearize();
++	LOADER_STEP(12);
+ 	if (!loader_return_entered) {
+ 		loader_log_append_msgbuf();
+ 	}
+@@ -397,7 +716,24 @@
+ 			loader_log_putc(*c);
+ 		}
+ 	}
+-	loader_jump(0, 0);
++	/*
++	 * On the panel instead of the jump: see loader_dump_log(). The blocks said the
++	 * jump is taken and the loader never speaks again, so the log is put where the
++	 * only remaining reader is a camera.
++	 */
++	LOADER_STEP(13);
++	/*
++	 * reason 2, the checkpoint's own, not reason 0.
++	 *
++	 * The blocks on the panel said everything before this line completes -- thirteen
++	 * of sixteen lit, the fourteenth never drawn -- so the processors, the DSPs and
++	 * the memory vote are all fine and only the jump does not come back. The
++	 * checkpoint returns through this same stub on every log run; the one thing it
++	 * passes differently is the reason, and reason 0 is the loader's "orderly end"
++	 * branch, which is not the one this loader has ever been seen to take.
++	 */
++	loader_jump(2, loader_stub_slot[2]);
++	LOADER_STEP(14);
+ }
+ 
+ /* Bring-up aid: stop here if the loader asked for checkpoint n. */
+@@ -439,11 +775,18 @@
+ 	}
+ 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
+ 	if (!as_panic) {
+-		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+-		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+-		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+-		hakios_adsp_stop();            /* and the audio DSP */
+-		hakios_mpss_stop();            /* and the modem */
++		hakios_var_save_on_return();
++		hakios_ufs_flush_on_return();
++		/*
++		 * The orderly stops are skipped on this port, and that is the whole point
++		 * of this edit: hakios_adreno_stop() hangs here, so every path that called
++		 * it first -- this timer, "oem stop", the five fingers -- never reached
++		 * loader_return() and the log was lost, while the checkpoint path, which
++		 * stops nothing first, always came back. 19:15: return slot patched at
++		 * 10346e7f0, checkpoint 63, "kernel returned: log at 103bd49c0, 466134
++		 * bytes". The run is over either way; the loader takes the processor back
++		 * without them.
++		 */
+ 	}
+ 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
+ 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
+@@ -451,9 +794,15 @@
+ 			delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
+ 		}
+ 	}
+-	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
++	if (as_panic) {
++		loader_return_test((void *)(uintptr_t)1);
++	}
++	loader_return_now();
+ }
+ 
++/* How long a run lasts when no loader_return_after arrived. */
++#define LOADER_RETURN_DEFAULT_SECS 180
++
+ __startup_func
+ static void
+ loader_return_timer_init(void)
+@@ -461,12 +810,39 @@
+ 	uint32_t seconds = 0;
+ 	uint64_t deadline;
+ 
+-	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
++	/*
++	 * Say what was parsed. This used to return in silence when the boot-arg was
++	 * absent or zero, so a run that never handed control back looked exactly
++	 * like a run whose timer never fired -- and there was no way to tell from
++	 * the loader whether it had asked for a budget at all.
++	 */
++	boolean_t got = PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds));
++
++	hakios_tl("loader_return: loader_return_after %s, seconds=%u\n",
++	    got ? "present" : "absent", (uint64_t)seconds);
++	/*
++	 * No boot argument, and the loader this device boots from writes its own fixed
++	 * command line, so it never sends one. A log run still has to end with its log
++	 * in the loader's hands: the default is long enough for launchd and the window
++	 * server to have spoken, and short enough not to wait. The exit it arms is
++	 * loader_return_now(), the jump the checkpoint path makes -- not
++	 * loader_return(), whose ten prologue calls hang on this port.
++	 */
++	if (!got || seconds == 0) {
++		/*
++		 * No budget asked for: the run goes on until something else ends it. The 180-second
++		 * default this used to take ended every long run three minutes in, and the way out it
++		 * takes (loader_return_now from a timer) panics on this board -- which looked exactly
++		 * like the machine freezing. A loader that wants the log back asks for it, as the log
++		 * runs do with loader_return_after=180.
++		 */
++		hakios_tl("loader_return: no budget asked for: the run goes on\n");
+ 		return;
+ 	}
+ 	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
+ 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(call, deadline);
++	hakios_tl("loader_return: timer armed for %u seconds\n", (uint64_t)seconds);
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
+ 
+@@ -487,10 +863,9 @@
+ 			loader_log_putc(*c);
+ 		}
+ 		hakios_var_save_on_return();
+-		hakios_adreno_stop();
+-		hakios_wifi_stop();
+-		hakios_adsp_stop();
+-		loader_return();
++		hakios_ufs_flush_on_return();
++		/* (the stops that used to be here hang: see loader_return_now) */
++		loader_return_now();
+ 	}
+ 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(loader_stop_call, deadline);
