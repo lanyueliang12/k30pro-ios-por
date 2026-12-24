@@ -1,129 +1,144 @@
 # HakiOS on Redmi K30 Pro / Zoom (`lmi` / `lmipro`) — 移植修改与工具集
 
-> 基于 [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel)（`xnu-8796.121.2`）在 **Redmi K30 Pro / 变焦版（`lmi` / `lmipro`，骁龙 865 SM8250 / Kona，Adreno 650，2400×1080 OLED）** 上的真机移植记录、内核/用户态源码补丁、无损分区方案与 Windows 刷机工具。
->
-> **合规声明**：本仓库**仅包含自研代码、开源补丁、构建脚本与工程文档**。不包含任何 Apple iOS 系统镜像（`system.apfs` / IPSW）、`dyld_shared_cache`、高通/小米闭源固件（`fw-gpu`、`fw-wifi`、`fw-bluetooth`、`fw-audio`）、第三方 `.ipa` 或实机个人分区备份。iOS 系统文件与设备固件均需由使用者从 Apple 官方固件及本人设备自行提取。
+基于 **HakiOS（`xnu-8796.121.2` + iOS 16.5）** 在 **Redmi K30 Pro / Zoom（`lmi` / `lmipro`，SM8250 / Adreno 650）** 上的内核/用户态移植修复、无损分区方案、Windows 刷机工具与调试记录。
+
+> **合规声明**：本仓库**不包含**任何 Apple 系统镜像（`system.apfs`）、`dyld_shared_cache`、闭源高通/小米固件（如 `aw8697_haptic.bin`、`board-2.bin`、`sbl1.mbn` 等）、第三方 `.ipa`、个人设备备份、序列号/IMEI 或个人通话日志；仅包含纯源码补丁、工具脚本与技术文档。
+
+---
+
+## 更新日期：2026-12-24
+
+相比 2026-12-01 初版，本次全面同步了 12 月全部已实机验证进展（含 **Metal/Turnip、QUPv3 SE13 + GPI1 硬件触控、基带/VoLTE/短信/蜂窝数据、TFA9874 硬件通话音量与 HUD、去来电号码与通话记录、多运营商适配、内置「工具箱」与实时功耗、麦克风 `hakios.mic.c`、AW8697 线性马达、PM8150L 手电筒、IRIS2 H.264 硬解、GPS/GNSS、温控闭环、USB 串口/MTP、`cp61b` 纯内存模式修复、刷机工具升级**）。
 
 ---
 
 ## 一、实机功能与修改总览
 
-以下改动均基于 `lmi` / `lmipro`（MIUI / Android 底座）在真机上定位与修复，按模块划分：
+### 1. GPU / Metal / Turnip 与显示合成
+- **Metal 渲染栈**：`metal2vulkan (m2v) + Turnip (Vulkan) + Adreno 650`。
+- **关键性能优化**（地铁跑酷锁满 **59.6–60.2 fps**，王者荣耀 **58–61 fps**）：
+  - `presentDrawable:` 提前至 `addScheduledHandler`；encode 移到独立线程；
+  - drawable IOSurface 首次出现标记 `HakiosGPUOnly`，移除每帧 `IOSurfaceLock(ReadOnly)`（以 `k30_mark_gpu_drawn` 替代）；
+  - GL direct-mirror、跳过底部小白条 5-FBO 模糊、按层可见性绘制、跳过被遮挡离屏 draw/clear；
+  - 内核 `fb_flip=2`（零拷贝翻页）、`fb_filter=0`（关闭 CPU 双线性缩放）、fb 三缓冲、DDR 带宽投票 42.75 GB/s；
+  - Turnip 强制王者 GMEM、D32S8 `store=0`。
+- **B 站视频黑屏修复**：`newLibraryWithSource:` 钳制 `-std=metal3.1` → `-std=ios-metal3.0` 并按序回退 `metal3.0 / ios-metal2.4 / metal2.4 / ios-metal2.2`。
+- **显示基础**：Command-Mode TE 防撕裂、OLED 真息屏/亮屏（DCS `0x28`/`0x29`）、亮度与自动亮度、旋转。
 
-### 1. 显示、GPU 与亮度
-- **Adreno 650 硬件渲染**：GPU 22 步完整启动，配合 Mesa Freedreno（`FD650`）完成硬件合成；移除会阻塞渲染队列的 `glwait=0`，恢复流畅预览与桌面动画。
-- **Command-Mode 显示撕裂/错位修复**（`bsd/dev/hakios.display.c`、`iokit/Kernel/MiniIOMobileFramebuffer.cpp`）：
-  - 默认启用 `fb_scan=1` 与 `10,368,000` 字节 staging buffer，利用 `VM_WIMG_WCOMB`（`0x6`）映射面板物理帧缓冲别名 `fPanelAlias`；
-  - 新增独立 `copier` 线程并在 TE 空闲窗口（扩宽至 TE 前 `350 us`）整帧写入，解决滑动错位与撕裂。
-- **OLED 息屏省电**：在 `hakios.display.c` 实现面板 `DCS 0x28` / `0x29` 熄屏控制与 200 ms 空闲 VSync 降频。
-- **亮度调节与防软重启修复**：
-  - 内核侧通过 `iokit/Kernel/hakios.backlight.cpp`（`AppleARMBacklight`）对接 `hakios_display_brightness()` 发送面板 DCS 调光命令；
-  - 用户态 `userland/src/inject.c` 新增 `brightness_dictionary_fix()`，hook `-[CBDisplayModuleiOS copyPropertyForKey:]` 将 `"DisplayBrightness"` 标量包装为含 `"Brightness"` / `"Nits"` / `"NitsPhysical"` 的字典，修复拖动松开亮度滑块时 `backboardd` 触发 `SIGABRT` 软重启的问题。
+### 2. QUPv3 SE13 + GPI1 硬件触控与按键
+- **FT3518 硬件 I2C 触控**：由软件 bit-bang/轮询升级为 **QUPv3 SE13 + GPI1 GSI DMA + GIC 中断 316**；63 B 全包读取约 `1.63–1.78 ms`、`lmi-touch` CPU `< 0.5%`、`fail=0`（含 `GPIO39` 原生中断唤醒）。
+- **物理按键**：电源键/音量键/锁屏唤醒；通话期间内核接管音量键调节 TFA9874 硬件通话音量（不改动媒体音量），到达最小/最大档继续按仍会触发 HUD 弹出。
 
-### 2. Wi-Fi 与蓝牙（QCA6390）
-- **Wi-Fi 启动与连网防卡死**：
-  - `hakios.umi_wifi.c` / `hakios.wifi.c`：适配无属性设备树默认识别 Kona、默认启用 `wifi=1`、补全 `umi_files[]` 列表、修正 `FW_RESIDENT_OFFSET`（`0x01000000`）并放宽 `m3.bin` 长度校验（`size > size` 才报错）；
-  - `wifi/lx/src/lx_bus.c`：将 `irq_group()` 无限拉包循环改为 NAPI 风格的**单轮 `DATA_BUDGET=64`** 并在 `lx_irq_runs()` 增加调度让出点，彻底解决连网大流量时 `wifi-irq` 锁死系统的问题。
-  - *已知现象*：在无外网 IPv6 出口的特定路由器（如实测 `10086` AP）上，Safari 可能因 Happy Eyeballs 卡在加载阶段；手机热点等正常网络可用。
-- **蓝牙与蓝牙耳机音频**：
-  - `hakios.umi_bluetooth.c` / `umi_pcie.c` 与 Wi-Fi 协同共存；
-  - 补全 `com.apple.BTServer.le.plist` / `avrcp.plist` 并在 `SpringBoard` 就绪后重启 `mediaserverd` 建立 `com.apple.BTAudioHALPlugin.xpc` 连接（`BTAudioHALPlugin.driver` 需由用户从官方 iOS 固件自提），实机验证蓝牙耳机连接与出声正常。
+### 3. 基带、VoLTE 通话、短信、蜂窝数据、通话记录与多运营商
+- **SDX55M 六步启动**：PMX55 → PCIe2 → SMMU/BHI/MHI → Sahara → QRTR 正常就绪。
+- **VoLTE 双向通话与原生界面**：`InCallService` LaunchServices 登记修复、冷启动首通来电原生横幅/全屏通话、通话计时。
+- **去/来电号码与通话记录**：放开 `hk_tu_proxy_call()` 对去电（`outgoing == YES`）的 `handle` / `destinationID` / `callerNameFromNetwork` / `displayContext` / `remoteParticipantHandles` 填充；挂断时通过 `CallHistory.framework` (`CHManager addToCallHistory:`) 写入系统通话记录（方向、号码、时长、已接/未接）。
+- **短信与蜂窝数据开关**：SMS 收发 + XPC 通知；蜂窝数据关闭走 QMI `WDS Stop Network Interface`（真拆 PDP），打开重建链。
+- **多运营商适配**（⚠️ 目前仅中国电信 `460-11` 实卡验收，移动/联通/广电待真卡实测）：
+  - 用户态 `hk_telephony.m`：按 `mcc/mnc` 动态映射国内四家名称（移动 `460-00/02/04/07/08`、联通 `460-01/06/09`、电信 `460-03/05/11`、广电 `460-15`）、CarrierBundle ID、`isoCountryCode` 及实时 `kSmsMobileCountryCode`，清除写死默认值并打印 `carrier:` 变化日志。
+  - 内核 `hakios.lmi_mdm.c`：修复 `WDS[IMS]` 第 3 次重试无效枚举 `7 → 8`（`QMI_WDS_IP_FAMILY_UNSPECIFIED`）；仅对电信保留 `prof3gpp2=102` + 大写 `"IMS"`，其余运营商改发纯 3GPP + 小写 `"ims"`；`WDS[4G]` 首次被拒时自动回退 `cmnet`/`3gnet`/`ctnet`/`cbnet`。
 
-### 3. 外放扬声器（`TFA9874` + ADSP）
-- 修复 `bsd/dev/hakios.sound.c` 中 `afe_on()` 数据线错配（`lmi` DTS 为 `SD0 / gpio139`，原代码误用 `SD1 / gpio140` 导致锁相正常却无声）；
-- `bsd/dev/hakios.tfa.c` 补齐 `tfa98xx.cnt` 关键寄存器配置与 `MANSCONF` 保序流程，关闭触发 `TDMERR` 的 TX IV-sense 槽位，实机恢复正常外放音量。
+### 4. 音频（TFA9874）、麦克风、ADSP 与线性马达（AW8697）
+- **扬声器通路与功放**：`PRIMARY_MI2S_RX`（WEST tile GPIO `138/141/139/140`）+ `hakios.tfa.c` 驱动 NXP TFA9874（I2C `0x34`，`DEVICE_ID = 0x0c74`）。
+- **TFA9874 硬件通话音量 + 通话音量条 HUD**：
+  - 因未向 ADSP 注册 CVP 音量校准表导致 `VSS_IVOLUME_CMD_SET_STEP (0x112c2)` 返回 `ADSP_EFAILED (0x1)`，最终改走 TFA9874 硬件音量：通话中将 `AMPGAIN` 降至 `24 (0x431c)`，按反向衰减表 `TDMSPKG = {15(mute), 15, 12, 8, 4(默认), 0(最大)}` 调节，档位 `0` 使用 `SYSCTRL.AMPE=0` 硬静音，挂断恢复 `AMP=190 (0x57dc) / TDMSPKG=4 / AMPE=1`。
+  - 内核导出只读 `sysctl kern.hakios.voice_vol_state`，SpringBoard（`hk_incoming.m`）绘制左侧竖向毛玻璃胶囊音量条（`0..5` + 扬声器/静音图标，`1.7 s` 自动隐藏）。
+- **麦克风 (`hakios.mic.c`, `mic=4`)**：补充 `ensure_map()` 防护与 `mic_lmi` 分支，修正 `lmi` 的 TLMM 复位脚与 SoundWire 引脚数/寄存器读取路径，避免越界访问崩溃，录音与通话上行正常。
+- **线性马达 (`hakios.haptic.c`)**：SM8250 `lmi` 独立适配 AW8697（WEST TLMM GPIO `135/134`），`UMI_HAPTIC_MAX_GAIN` `0x40 → 0x68`、升压 `BST_VO` 策略调整、`level==5` 静默日志。
 
-### 4. 触控、实体按键、电池与 CPU 调频
-- **触控稳定性**：`bsd/dev/lmi-touch.c` 移除诊断遗留的 4000 tick（80 秒）有界退出循环及短暂坏帧退出逻辑，优化轮询间隔，并将屏幕左下角调试色块设为受 `lmi_touch_blocks` 门控默认关闭。
-- **实体按键**：`bsd/dev/hakios.buttons.c` 将音量上键修正为 `lmi` 实机对应的 `pm8150@0 gpio6`（`0x0c5` / channel 25），解决误读导致音量上键锁死。
-- **实时电池电量**：`bsd/dev/hakios.battery.c` 切换至 `PM8150B FG-Gen4`（`0x240` / `0x241`）与 `SMB5`（`0x213` / `0x210`），上报真实电量百分比、电压、电流与温度。
-- **CPU 动态调频**：`bsd/dev/hakios.cpufreq.c` 与 `hakios.input.c` 默认启用三集群 EPSS 调频（4 小核 `1804 MHz` / 3 大核 `2419 MHz` / 1 超大核 `2841 MHz`）及触控唤醒升频、空闲降频。
+### 5. 内置「工具箱」App（`HakiosTools.app`）与实时功耗 HUD
+- 内核 `hakios-band.c` 新增可读写 `sysctl kern.hakios.hud_on`（`CTLFLAG_ANYBODY`，**默认关闭 `0`**，切开下一帧即生效并重置 FPS 计时）。
+- `hakios.battery.c` 新增 `hakios_battery_power_mw()`，左上角浮窗第 4 行显示实时功耗 **`PWR x.xxW`**（黄）或 **`CHG x.xxW`**（绿）。
+- 新增内置 App **「工具箱」**（`/redwood/apps/HakiosTools.app`，`com.hakios.tools`，由 `com.redwood.apps` 自动登记到桌面）：
+  - 性能浮窗（FPS / CPU / GPU / PWR）实时开关 + 重启记忆偏好（`com.hakios.hud.plist`）；
+  - 调试开关（实时读写 `kern.hakios.data_session` + `DebugFlag1`/`DebugFlag2` 预留位）；
+  - 每秒刷新实时状态（`hud_on`、通话音量档位、功耗 `W / mV / mA`、电量/温度、蜂窝注册/信号）。
 
-### 5. 后置主摄相机（`IMX686` + `AK7377`）
-- `bsd/dev/lmi_imx686_probe.inc` 接入 `AK7377` VCM 对焦马达（`0x0f`，`ldoc4 2800 mV`），实现自动对焦与点击对焦；
-- 用户态 ISP 走定点化优化与 4 分片抓拍渲染，默认关闭实况（Live Photo）并改用 JPEG 快速出片，预览稳定 `27–30 fps`，成片渲染+编码压至 1 秒内（前摄升降、超广角、长焦未接入）。
+### 6. 相机（IMX686）与手电筒（PM8150L）
+- 后置 IMX686 预览/拍照多槽位环形缓冲（`LMI_RING_SLOTS`）、SOF 时序跟踪与晚帧丢弃，`camera_device.c` `HELD` `3 → 5`，支持闪光灯联动。
+- 手电筒切换为 `lmi` 实机 **PM8150L**（SPMI SID5 `0xd300`，限流 125 mA、单次最长 30 s、电池 >45 °C 关断），`inject_sb.c` 暴露 `AVFlashlight` 给控制中心。
+- 前置升降与副摄仅做了 `cam_popup_probe=1` 只读引脚探测。
 
-### 6. 持久化存储、FileProvider 与中文界面
-- **真·实时持久化（Native UFS + Journaled HFS+）**：
-  - 在 `darwin` 分区划出 `[16 GiB .. 64 GiB)` 给 `/dev/ufs_darwin_var`，`hakios.ufshc.c` 带硬件 LBA 写保护白名单；
-  - 集成 Apple OSS `hfs-627.100.6`（`bsd/hakios_hfs/`）与 `newfs_hfs`，实现 `/private/var` 实时异步读写落盘；修复 `loader_return()` / `lmi_ios_request_quiesce()` 关中断下持锁死锁问题。
-- **FileProvider（「文件」App 显示与 Safari 下载）**：
-  - 在 `hfs_readwrite.c` 显式应答 13 个 APFS `'J'` ioctl（同时保留 `default: return ENOTTY` 以兼容 `dyld` 探测），配合 `libfpfix`（`-[FPDVolume isEligibleForFPFS:]` 允许本地可写 HFS+），修复「我的 iPhone」显示为空及 Safari 下载项无法进入「下载」目录的问题。
-- **简体中文界面**：参考 [Liquidation0619/hakios-thyme-mi10s](https://github.com/Liquidation0619/hakios-thyme-mi10s)，在自建镜像脚本中保留 `zh-Hans`/`zh-Hant`/`zh_CN`/`zh_TW` 本地化及 `PingFang Medium` 字重（避免桌面图标文字变方框）。
+### 7. 视频硬解（IRIS2 VPU H.264）、Wi-Fi / 蓝牙、GPS/GNSS 与温控
+- **H.264 硬解**：`hakios.lmi_vpu.c` + `libredwood-vpu.dylib`，320×240 / 720p / 1080p `ALL PASS`，B 站 720p 满帧。
+- **Wi-Fi / 蓝牙（QCA6390）**：国行板级校准、`umi_wifi_open_bt_gate()` 门控替代盲等 8 s、PCIe 重枚举 3 次重试、BT 音频输出。
+- **GPS / GNSS 与 `locationd`**：QMI LOC + `kern.hakios.gnss_enable` + `lmi_gnssd` → `CLSimulationManager`（室内见星 55 颗，室外待测）。
+- **CPU / 25×TSENS 温控**：EPSS 三集群动态调频；25 路 TSENS 温控闭环；`thermald` 映射 `{0,10,20,30,40}` 修复 Foundation 离散值判定。
 
-### 7. 加载器补丁、无损双系统方案与刷机工具
-- **加载器修复（`loader.c`）**：
-  - `branch-shotfix-clean.patch`：修复 `oem screenshot` 上传 10 MB 显存期间 `usb_wait()` 饿死内核 UFS 磁盘请求导致手机复位的问题；
-  - 支持 `checkpoint 61` 纯内存零写入模式（不碰手机分区，重启回 Android）与 `checkpoint 64` 持久化模式；
-  - 修复 `misc` 分区残留 `boot-recovery` BCB 导致循环进加载器的问题（`clear_misc_bcb()`）。
-- **无损 64 GiB 分区方案（应对 Android `baseband_guard`）**：
-  - 针对第三方内核 `baseband_guard` 拦截 Android 用户态写 `/dev/block/sda` 的限制，使用静态 `f2fs-resize`（`F2FS_IOC_RESIZE_FS`）原地缩容后，生成校验双份 CRC 的 `GPTW` 包，通过 UEFI `EFI_BLOCK_IO_PROTOCOL` 安全写入/恢复 GPT（已实机验证双系统划区与无损还原 226 G `/data`）。
-- **Windows 图形工具（`k30pro-ios-flasher`）**：集成三步式引导（临时试用 / 一键刷机 / 一键还原）、GPT 双快照校验、分块断线重试、实机实时日志/截图与局域网 HTTP 传包服务。
-
----
-
-## 二、当前不可用 / 未实现项
-
-- Apple ID 登录、iCloud、App Store、激活认证（无 SEP）
-- 蜂窝通话、短信、移动数据
-- Metal 渲染（多数重度依赖 Metal 的第三方 App 或自研播放器无法出画面，如 B 站客户端；Safari 网页播放与系统解码正常）
-- 前置升降摄像头、后置超广角与长焦镜头
+### 8. 系统应用、持久化、越狱、USB 串口/MTP 与 Loader/刷机工具
+- **Weather / Maps / App Store**：修复 Mica `.heic`、`RenderBox`/`VectorKit` `.metallib`、`MKMapSnapshotter`、Maps 拉伸/接缝；App Store 通过 `sapd` + `libhakios-mescal.dylib` 恢复页面与目录加载。
+- **持久化与 `/var/jb` 无根越狱**：原生 UFS + 可写 HFS+ `/private/var`、13 项 APFS `'J'` ioctls、`ipainstall` 容器自愈、Procursus / Sileo / TrollStore。
+- **USB 串口与 MTP**：USB 串口 Console + MTP 双卷读写（`Files` + `Mobile Data`）。
+- **Loader `cp61b` 纯内存模式修复**：修复 `oem run 61` 跳过 `.xnup` `cmdline` 追加且缺少只读 `ufs=2 ufs_native=1` 的问题（不含 `ufs_write=1`，保持严格零写入），同步 I0 USB 交接、HUNG 恢复与 `usbserial`。
+- **Windows 刷机工具 `flasher/`**：支持 `usb_console` / `usb_mtp` 识别、USB 模式截屏修复（`fComposeBase`）、22 项单元测试。
 
 ---
 
-## 三、拟公开的仓库目录与源码边界
+## 二、当前不可用 / 未验证项
+
+1. **App Store 登录 Apple ID、下载/解密/安装链**（`ipatool`、`installerd`、`unfairplay` 等未移植）
+2. **系统 Settings 全局 Apple ID / iCloud / APNs**
+3. **室外真实 GNSS 定位**（室内可见星，尚缺室外 fix 验证）
+4. **指南针**（已可转动但速度慢、方向待校准）
+5. **距离传感器**
+6. **HEVC / 10-bit 硬件解码**
+7. **前置升降摄像头与后置副摄切换**
+8. **飞行模式（暂缓）**
+9. **来电铃声**
+10. **中国移动 / 中国联通 / 中国广电实卡验证**（无卡适配已完成，当前仅 `460-11` 中国电信实测）
+
+---
+
+## 三、仓库目录与源码边界
 
 ```text
 .
-├─ README.md                       # 本说明文档
-├─ LICENSE                         # 自研工具与脚本协议（MIT）
-├─ LICENSE.APSL                    # XNU 派生部分协议（APSL 2.0）
-├─ NOTICE.md                       # 上游源码与第三方开源许可声明
-├─ patches/                        # 内核、加载器与用户态源码补丁
-│   ├─ kernel/                     # display / backlight / buttons / battery / wifi / bt / tfa / camera / ufs / hfs-j-ioctl / build wiring
-│   ├─ loader/                     # screenshot 修复、cp61/cp64、misc BCB 清理、UEFI GPTW 写入
-│   ├─ uefi/lmiPkg/                # lmi Project Mu / Silicium 平台纯文本配置（不含闭源 DXE 二进制）
-│   └─ userland/                   # inject.c（亮度字典修复）、fpfix.c（FPFS hook）、ISP/AF 加速补丁、蓝牙启动工具
-├─ tools/                          # userdata-carve.py、f2fs-resize.c、UEFI GPTW 打包脚本等
-├─ flasher/                        # Windows 刷机工具源码（app.py、core/、ui/、tests/）
-├─ docs/                           # 各模块详细原理、实机排障与构建指南
-│   ├─ display-and-power.md        # 显示防撕裂、OLED 息屏、FT3518 触控、EPSS 调频、UFS/HFS+ 持久化与中文界面
-│   ├─ wifi-bt-audio-notes.md      # Wi-Fi (QCA6390)、蓝牙音频与 TFA9874 外放详细说明及固件自提
-│   ├─ battery-and-buttons.md      # PM8150B FG-Gen4 实时电量与 PM8150 按键修复说明
-│   ├─ camera-imx686.md            # IMX686 + AK7377 对焦、快速 ISP/JPEG 与实况开关配置
-│   ├─ fileprovider-and-brightness.md # FileProvider 13 个 'J' ioctl 与亮度防软重启说明
-│   ├─ partition-carve-and-gptw.md # 无损 64 GiB 分区划分与 GPTW 格式说明
-│   └─ uefi-gpt-write-baseband-guard.md # Android baseband_guard 拦截与 UEFI GPT 写回方案
+├── README.md
+├── LICENSE             # MIT（tools / flasher / loader / userland / docs）
+├── LICENSE.APSL        # APSL 2.0（patches/kernel 内 XNU/HFS 衍生代码）
+├── NOTICE.md
+├── docs/               # 专题技术文档与变更总汇
+├── flasher/            # Windows GUI 刷机工具纯源码
+├── patches/
+│   ├── kernel/         # 内核驱动与补丁（不含闭源固件）
+│   ├── loader/         # xnuloader 补丁与构建脚本（含 cp61b）
+│   ├── uefi/lmiPkg/    # Mu-Silicium lmiPkg 平台配置
+│   └── userland/       # 守护进程、工具与 HakiosTools 源码
+└── tools/              # 分区切分、f2fs-resize 与串口调试脚本
 ```
-
-### 绝对不随仓库分发的目录/文件（均已加入 `.gitignore`）
-- `system.apfs`、`ios.img`、`cam-open.apfs`、`preview-*.xnup` 等任何包含 Apple 二进制/系统文件的镜像
-- `fw-wifi/`、`fw-gpu/`、`fw-bluetooth/`、`fw-audio/`、`fw-haptic/` 及内嵌固件数组头文件
-- 从本机 `xbl` 提取的闭源 DXE 二进制或合成后的 `SILICIUM_UEFI.fd`
-- 个人设备的 `gpt-*.bin`、`boot.img`、`recovery.img`、`super` 等分区备份
 
 ---
 
 ## 四、详细文档索引
 
-| 文档 | 内容摘要 |
+| 文档 | 内容 |
 |---|---|
-| [显示、触控、调频与持久化](docs/display-and-power.md) | Command-Mode TE 防撕裂、OLED 息屏、FT3518 80 秒断触修复、EPSS 调频、UFS/HFS+ 持久化、截图防复位与中文界面 |
-| [Wi-Fi、蓝牙音频与外放](docs/wifi-bt-audio-notes.md) | `compatible=D22AP`、`m3.bin` 校验、`irq_group` NAPI 改写、`BTAudioHALPlugin` 时序、`TFA9874` `SD0` 修复与固件自提 |
-| [实时电量与实体按键](docs/battery-and-buttons.md) | `PM8150B FG-Gen4` SPMI 寄存器与换算、`PM8150` `0x0c5` 音量上键修复 |
-| [相机移植与 ISP 优化](docs/camera-imx686.md) | `IMX686`、`AK7377` 对焦、`glwait=0` 移除、定点 ISP/AF 加速、`com.apple.camera.plist` 关闭实况/切 JPEG |
-| [文件 App 与亮度滑块修复](docs/fileprovider-and-brightness.md) | FileProvider 13 个 `'J'` ioctl、`fpfix`、`512B` `inject.conf` 限制、亮度字典防 `backboardd` `SIGABRT` |
-| [无损 64 GiB 划区与 GPTW](docs/partition-carve-and-gptw.md) | `F2FS_IOC_RESIZE_FS`、4096B LBA、双 CRC `GPTW` 格式与 `resize.f2fs` 扩容坑 |
-| [baseband_guard 与 UEFI 写盘](docs/uefi-gpt-write-baseband-guard.md) | Android 整盘禁写排查、`EFI_BLOCK_IO_PROTOCOL` 写回与 `old_*` 实测校验 |
+| [`docs/ALL-CHANGES-20261224.md`](docs/ALL-CHANGES-20261224.md) | 2026-12-24 全部改动总汇 |
+| [`docs/metal-turnip-adreno650.md`](docs/metal-turnip-adreno650.md) | Metal / Turnip 性能优化与 B 站黑屏修复 |
+| [`docs/touch-qupv3-gpi1.md`](docs/touch-qupv3-gpi1.md) | FT3518 QUPv3 SE13 + GPI1 硬件触控迁移 |
+| [`docs/baseband-call-volume-hud.md`](docs/baseband-call-volume-hud.md) | VoLTE 通话音量分析、TFA9874 方案与 HUD |
+| [`docs/audio-mic-haptic-20261224.md`](docs/audio-mic-haptic-20261224.md) | 扬声器 TFA9874、麦克风 `hakios.mic.c`、ADSP 与 AW8697 马达 |
+| [`docs/cellular-data-switch.md`](docs/cellular-data-switch.md) | 蜂窝数据开关（QMI WDS Stop） |
+| [`docs/vpu-hwdecode-h264.md`](docs/vpu-hwdecode-h264.md) | IRIS2 VPU H.264 硬件解码 |
+| [`docs/gps-mtp-thermal.md`](docs/gps-mtp-thermal.md) | GPS/GNSS、USB MTP 与 25×TSENS 温控 |
+| [`docs/system-apps-weather-maps.md`](docs/system-apps-weather-maps.md) | 天气 / 地图系统应用修复 |
+| [`docs/appstore-16.5-conclusions.md`](docs/appstore-16.5-conclusions.md) | App Store 16.5 调研结论与限制 |
+| [`docs/compass-slpi.md`](docs/compass-slpi.md) | 指南针与 SLPI 传感器现状 |
+| [`docs/display-and-power.md`](docs/display-and-power.md) | 显示与亮灭屏基础文档（初版） |
+| [`docs/wifi-bt-audio-notes.md`](docs/wifi-bt-audio-notes.md) | Wi-Fi / 蓝牙 / 音频基础笔记（初版） |
+| [`docs/battery-and-buttons.md`](docs/battery-and-buttons.md) | 电池与按键基础文档（初版） |
+| [`docs/camera-imx686.md`](docs/camera-imx686.md) | IMX686 后置主摄基础文档（初版） |
+| [`docs/fileprovider-and-brightness.md`](docs/fileprovider-and-brightness.md) | 持久化 FileProvider 与亮度 |
+| [`docs/partition-carve-and-gptw.md`](docs/partition-carve-and-gptw.md) | 无损分区切分与 GPTW |
+| [`docs/uefi-gpt-write-baseband-guard.md`](docs/uefi-gpt-write-baseband-guard.md) | UEFI GPT 写入与 `baseband_guard` |
 
 ---
 
 ## 五、致谢与上游参考
 
-本项目基于以下开源项目与社区成果构建，代码均保留原版权与适用许可证（APSL 2.0 / MIT / BSD）：
-- [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) 与 `hackios-xnu-userland`（核心架构、XNU 补丁与构建体系）
-- [JopangJovan/hackios-xnu-kernel-umi](https://github.com/JopangJovan/hackios-xnu-kernel-umi)（小米 10 `umi` SM8250 移植参考）
-- [Liquidation0619/hakios-thyme-mi10s](https://github.com/Liquidation0619/hakios-thyme-mi10s)（小米 10S `thyme` 中文界面与 `PingFang Medium` 字体保留方案）
-- [Fsasdddd/lmi-uefi-touch-gpu](https://github.com/Fsasdddd/lmi-uefi-touch-gpu)（`lmi` UEFI、触控、GPU 与异步显示架构参考）
-- [dekefake/hackios-op8pro](https://github.com/dekefake/hackios-op8pro) 与 [Evsio0n/instantnoodle-xnu](https://github.com/Evsio0n/instantnoodle-xnu)（SM8250 外设、合规打包与固件分离规范参考）
-- [Project-Silicium/Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium)、Mesa Freedreno、Linux `ath11k` 与 Apple OSS `xnu` / `hfs`
+- `oosexgang/hakios-xnu-kernel`（HakiOS 核心）
+- `JopangJovan/hackios-xnu-kernel-umi`、`Liquidation0619/hakios-thyme-mi10s`、`Fsasdddd/lmi-uefi-touch-gpu`、`dekefake/hackios-op8pro`、`Evsio0n/instantnoodle-xnu`
+- `Project-Silicium/Mu-Silicium`
+- Mesa **Turnip / Freedreno**、`metal2vulkan`
+- Linux `ath11k`、`i2c-qcom-geni`、Qualcomm `venus/iris`
+- Apple OSS（`xnu`、`hfs`）

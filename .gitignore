@@ -1,13 +1,20 @@
-# Not tracked: iOS system images, vendor firmware, personal backups, logs, and build artifacts
+# Python / patch / OS artifacts
 __pycache__/
 *.py[cod]
 *.orig
 *.rej
 *.bak*
 *.before*
+*.pre-*
 .DS_Store
+Thumbs.db
+.env
+.venv/
+venv/
+.vscode/
+.idea/
 
-# Binaries & disk images (Apple / vendor / builds)
+# Images, binaries, archives & symbols
 *.img
 *.apfs
 *.xnup
@@ -26,8 +33,12 @@ __pycache__/
 *.fd
 *.o
 *.a
+*.elf
+*.pdb
+*.gptw
+dyld_shared_cache*
 
-# Firmware directories & generated firmware headers
+# Closed-source firmware directories & embedded headers
 fw-gpu/
 fw-wifi/
 fw-bluetooth/
@@ -38,7 +49,7 @@ fw-touch/
 *bt_firmware.inc
 *btfw.h
 
-# Runtime / user directories
+# Runtime & local user directories
 backups/
 logs/
 dist/
