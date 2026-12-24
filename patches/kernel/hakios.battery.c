@@ -560,7 +560,7 @@ static uint32_t chg_wr_ok;
 
 /* Read-write controls (safe defaults!) */
 static int chg_mode = 2;            /* 0=ro, 1=SMB5 auto, 2=PD3.0 PPS auto (default; SMB5 fallback on non-PD) */
-static int chg_max_ma = 2000;       /* safe bring-up cap (clamped 500..3000 mA) */
+static int chg_max_ma = 3000;       /* lmi-live.dts max PD bus current cap (clamped 500..3000 mA) */
 static int chg_icl_req_ma = 0;      /* 0=auto, >0 manual SMB5 ICL */
 static int chg_fcc_req_ma = 0;      /* 0=auto, >0 manual SMB5 FCC */
 static int chg_pps_arm = 1;         /* BQ25970 2:1 PPS arm (default ON; protected by OVP/OCP/WDT/4.40V/45C) */

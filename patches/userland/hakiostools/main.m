@@ -85,7 +85,7 @@ static NSString *hk_apsd_name(int a) {
         self.title = @"工具箱";
         self.hudFooter = @"默认关闭，切换后下一帧立即生效。";
         self.dbgFooter = @"预留调试开关位置，状态会保存到 com.hakios.hud.plist。";
-        self.chgFooter = @"默认 PD/PPS+启泵(2A 安全上限，4.40V/45°C/WDT5s 保护)；关启泵锁后可用 Fixed 9V。";
+        self.chgFooter = @"默认 PD/PPS+启泵(3A 上限，4.40V/45°C/WDT5s 保护)；关启泵锁后可用 Fixed 9V。";
     }
     return self;
 }

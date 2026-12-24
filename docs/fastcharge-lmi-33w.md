@@ -32,7 +32,7 @@
 - 内核默认（仍支持 `lmi_chg=0/1/2` 启动参数覆盖）：
   - `kern.hakios.chg_mode = 2`（PD 3.0 PPS 自动识别，非 PD 回退 SMB5）
   - `kern.hakios.chg_pps_arm = 1`（自动启泵 2:1 `BQ25970`）
-  - `kern.hakios.chg_max_ma = 2000`（默认 2A 安全上限，可调 `1500/2000/2500/3000`）
+  - `kern.hakios.chg_max_ma = 3000`（默认拉满原厂 DTS 3A 上限，可调 `1500/2000/2500/3000`）
   - `kern.hakios.chg_pd_req_9v = 0`（关闭启泵锁后可用于无泵 Fixed `9V/2A`）
 - **HakiosTools「工具箱」**：提供「模式 / 限流 / BQ25970 2:1 启泵 / Fixed 9V (无泵)」四项控制及实时 `VBUS/IBUS (W)`、`VBAT/IBAT`、`TDIE/电池温/FLT`、`PDO/请求` 遥测（定时器原地更新标签，不触发 `reloadData`）。
 - **串口调试 (`COM10`)**：`usb> chglog` 导出 64 KB RAM 充电黑匣子日志。
