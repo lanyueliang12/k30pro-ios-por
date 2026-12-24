@@ -403,7 +403,7 @@ class FlasherMainWindow:
         self.var_auto_backup = tk.BooleanVar(value=True)
         self.var_flash_recovery = tk.BooleanVar(value=True)
         self.var_install_ksu = tk.BooleanVar(value=True)
-        self.var_boot_ios_after = tk.BooleanVar(value=False)
+        self.var_boot_ios_after = tk.BooleanVar(value=True)
         self.var_carve_size = tk.IntVar(value=64)
 
         # The four switches stay but move out of sight: they are the defaults a novice
@@ -446,7 +446,7 @@ class FlasherMainWindow:
             (self.var_auto_backup, "刷前自动 Root 备份原厂 boot/recovery/dtbo", 0, 0),
             (self.var_flash_recovery, "写入 offline 镜像到 recovery 分区", 0, 1),
             (self.var_install_ksu, "完成后安装 KernelSU 切换模块", 1, 0),
-            (self.var_boot_ios_after, "完成后直接离线进入 iOS", 1, 1),
+            (self.var_boot_ios_after, "刷机完成后自动进入 iOS（关掉则回 Android 装模块）", 1, 1),
         ):
             tk.Checkbutton(
                 self._advanced_opts,
@@ -643,6 +643,8 @@ class FlasherMainWindow:
                     "android_auth": "安卓（ADB 未授权，请在手机上点允许）",
                     "fastboot": "小米 Fastboot",
                     "xnuloader": "XNU Loader（iOS 加载器）",
+                    "usb_console": "iOS 运行中（USB 串口 Console）",
+                    "usb_mtp": "iOS 运行中（USB 串口 + MTP）",
                     "disconnected": "未连接",
                 }.get(snap.mode, snap.mode)
                 lines.append(f"设备：{mode_text}")
@@ -650,6 +652,14 @@ class FlasherMainWindow:
                     lines.append(f"序列号：{snap.serial}")
                 if snap.product:
                     lines.append(f"机型：{snap.product}" + ("" if snap.product in ("lmi", "lmipro") else "（不支持）"))
+                if snap.mode in ("usb_console", "usb_mtp"):
+                    port = snap.usb_mtp_port if snap.mode == "usb_mtp" else snap.usb_console_port
+                    if port:
+                        lines.append(f"串口：{port}（115200 8N1）")
+                    if snap.mode == "usb_console":
+                        lines.append("这是 iOS 的 USB 串口 Console（不是刷机模式）；串口输入 return 可回加载器，刷机请重启到 Android 或 Fastboot。")
+                    else:
+                        lines.append("这是 iOS 的 USB 串口 + MTP 模式（不是刷机模式）；要刷机请重启到 Android 或 Fastboot。")
 
                 if snap.mode == "android":
                     lines.append(f"root：{'已授权' if snap.has_root else '未授权（分区读写不可用）'}")
@@ -944,23 +954,23 @@ class FlasherMainWindow:
         bar.pack(fill=tk.X, pady=(0, 8))
         tk.Label(
             bar,
-            text="XNU Loader (xnuloader) 在线实时调试工具",
+            text="iOS 实时调试（自动识别 XNU Loader / USB 串口）",
             bg=COLORS["card"],
             fg=COLORS["fg"],
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side=tk.LEFT, padx=12, pady=10)
 
         self._make_btn(
-            bar, "抓取 UART 日志 (oem log)", self._on_xnu_log, bg=COLORS["blue"], lock_during_flash=True, font_size=9
+            bar, "抓取日志（自动）", self._on_xnu_log, bg=COLORS["blue"], lock_during_flash=True, font_size=9
         ).pack(side=tk.LEFT, padx=4, pady=6)
         self._make_btn(
-            bar, "截取 iOS 屏幕 (oem screenshot)", self._on_xnu_screenshot, bg=COLORS["emerald"], lock_during_flash=True, font_size=9
+            bar, "截取 iOS 屏幕（自动）", self._on_xnu_screenshot, bg=COLORS["emerald"], lock_during_flash=True, font_size=9
         ).pack(side=tk.LEFT, padx=4, pady=6)
         self._make_btn(
-            bar, "安全停止并保存 var_store (oem stop)", self._on_xnu_stop, bg=COLORS["amber"], lock_during_flash=True, font_size=9
+            bar, "安全停止并保存（自动）", self._on_xnu_stop, bg=COLORS["amber"], lock_during_flash=True, font_size=9
         ).pack(side=tk.LEFT, padx=4, pady=6)
         self._make_btn(
-            bar, "停止并重启回 Android", self._on_xnu_stop_reboot, bg=COLORS["red"], lock_during_flash=True, font_size=9
+            bar, "停止并重启回 Android（自动）", self._on_xnu_stop_reboot, bg=COLORS["red"], lock_during_flash=True, font_size=9
         ).pack(side=tk.LEFT, padx=4, pady=6)
 
         viewer = tk.Frame(wrap, bg=COLORS["card"], highlightthickness=1, highlightbackground=COLORS["border"])
@@ -1052,6 +1062,7 @@ class FlasherMainWindow:
                 ok, final_msg = payload  # type: ignore[misc]
                 self._set_busy(False)
                 self.root.after(300, self.refresh_device_state)
+                self.root.after(300, self.refresh_assets_ui)
                 if ok:
                     self.progress_var.set(100)
                     self.progress_text_var.set(str(final_msg))
@@ -1107,6 +1118,8 @@ class FlasherMainWindow:
             "fastboot": ("#1e3a8a", "#93c5fd"),
             "android": ("#0f766e", "#99f6e4"),
             "android_auth": ("#78350f", "#fde68a"),
+            "usb_console": ("#4c1d95", "#ddd6fe"),
+            "usb_mtp": ("#4c1d95", "#ddd6fe"),
             "disconnected": ("#334155", "#cbd5e1"),
         }
         bg, fg = style_map.get(mode, ("#334155", "#cbd5e1"))
@@ -1356,11 +1369,25 @@ class FlasherMainWindow:
         )
 
     def _persist_with_carve(self, carve_gib: int) -> None:
-        """Carve the port's partition first when the phone has none, then install."""
+        """Carve the port's partition first when the phone has none, then install.
+
+        The phone may be in fastboot when the button is pressed. Probing there
+        says "not android", the carve is skipped, and the install then reboots to
+        Android on its own and fails at write-darwin because no darwin exists.
+        So bring it to Android first -- the same way the install does -- and only
+        then decide whether a carve is needed.
+        """
         from core.device_ops import probe_devices
+
+        adb = self.paths.resolve("adb").path
+        fb = self.paths.resolve("fastboot").path
+        if adb is None or fb is None:
+            raise RuntimeError("缺少 adb.exe 或 fastboot.exe")
+        self.workflows._ensure_android(adb, fb, self._cancel_event, self._progress)
 
         snap = probe_devices(self.paths, deep_android=True)
         if snap.mode == "android" and not snap.has_darwin:
+            carve_gib = self._fit_carve_size(carve_gib)
             self.logger.log("INFO", f"手机还没有 iOS 独立空间，先划出 {carve_gib} GB ...")
             self.workflows.carve_darwin(
                 carve_gib, cancel_event=self._cancel_event, progress_cb=self._progress
@@ -1374,6 +1401,71 @@ class FlasherMainWindow:
             progress_cb=self._progress,
         )
 
+    def _fit_carve_size(self, wanted: int) -> int:
+        """Shrink the requested size when the phone cannot spare it.
+
+        A 128 GB phone has about 110 GiB of /data, so the default 64 GB carve
+        would leave around 46 GiB -- workable, but people with a full phone or a
+        previously shrunk /data can end up with almost nothing. Rather than fail
+        on the device with a partition-table error, look at how much room there
+        really is and drop to 32 GB when 64 does not leave a usable Android.
+        """
+        from core import carve as carve_mod
+
+        adb = self.paths.resolve("adb").path
+        try:
+            snap = __import__("core.device_ops", fromlist=["probe_devices"]).probe_devices(
+                self.paths, deep_android=True
+            )
+            if snap.mode != "android":
+                return wanted
+            rc, out = carve_mod._run(str(adb), snap.serial, "df -k /data 2>/dev/null | tail -1")
+            parts = (out or "").split()
+            free_kb = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            total_kb = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        except Exception:
+            return wanted
+        if total_kb <= 0:
+            return wanted
+
+        total_gib = total_kb / 1024 ** 2
+        free_gib = free_kb / 1024 ** 2
+        used_gib = max(0.0, total_gib - free_gib)
+
+        # A shrink can only go as low as what is already stored: f2fs relocates
+        # the tail, but it cannot make 100 GiB of files fit in 46 GiB. The test
+        # is against the used size, not the free one -- comparing with free is
+        # backwards and would downgrade a phone that has plenty of room.
+        def fits(gib: int) -> bool:
+            return (total_gib - gib) >= used_gib + 2
+
+        if fits(wanted):
+            left = total_gib - wanted - used_gib
+            if left < 8:
+                self.logger.log(
+                    "WARN",
+                    f"划 {wanted} GB 后安卓只剩 {left:.0f} GiB 余量，偏紧张；"
+                    f"想稳妥请在界面上改选 32 GB。",
+                )
+            return wanted
+
+        # Only 32 and 64 are offered, so stepping down means going to 32. A 512G
+        # phone has room for 64; a small or full one may not.
+        fallback = 32
+        if fallback < wanted and fits(fallback):
+            self.logger.log(
+                "WARN",
+                f"这台手机 /data 有 {total_gib:.0f} GiB、已用 {used_gib:.0f} GiB，"
+                f"划 {wanted} GB 后放不下现有数据；改为划 {fallback} GB。",
+            )
+            return fallback
+
+        raise RuntimeError(
+            f"空间不够：/data 共 {total_gib:.0f} GiB，已用 {used_gib:.0f} GiB。\n"
+            f"即使只划 32 GB，剩下的 {total_gib - 32:.0f} GiB 也装不下现有数据。\n"
+            "请先清理手机存储（删掉不用的照片/视频/应用）再试。"
+        )
+
     def _on_persist_boot_only(self) -> None:
         ok, errs, _ = self.paths.validate_mode("persist_boot_only")
         if not ok:
@@ -1382,7 +1474,7 @@ class FlasherMainWindow:
         if not self._confirm_critical(
             "更新系统文件 · 会改写 iOS 启动槽",
             "只重写 iOS 的启动槽（内核 + 引导卷），不会碰安卓，也不会清空 iOS 里的资料。\n"
-            "改完内核或补丁后用这个。",
+            "改完内核或补丁后用这个，更新完成后会自动进入 iOS。",
             "现在更新吗？",
         ):
             return
@@ -1702,14 +1794,14 @@ class FlasherMainWindow:
     # --- XNU Live Debug Actions ---
 
     def _on_xnu_log(self) -> None:
-        self._run_bg_task("抓取 XNU UART 日志", lambda: self.workflows.xnu_fetch_log(self._cancel_event))
+        self._run_bg_task("抓取 iOS 日志（自动）", lambda: self.workflows.ios_fetch_log(self._cancel_event))
 
     def _on_xnu_screenshot(self) -> None:
         def _do() -> None:
-            out = self.workflows.xnu_capture_screenshot(self._cancel_event)
+            out = self.workflows.ios_capture_screenshot(self._cancel_event)
             self._ui_queue.put(("shot", str(out)))
 
-        self._run_bg_task("截取 iOS 屏幕", _do)
+        self._run_bg_task("截取 iOS 屏幕（自动）", _do)
 
     def _display_screenshot(self, png_path: Path) -> None:
         self._last_shot_path = png_path
@@ -1728,10 +1820,10 @@ class FlasherMainWindow:
         self.shot_info_var.set(f"最新截图 ({w}x{h}) · {png_path}")
 
     def _on_xnu_stop(self) -> None:
-        self._run_bg_task("执行 oem stop 保存 var_store", lambda: self.workflows.xnu_stop_and_reboot(False, self._cancel_event))
+        self._run_bg_task("安全停止并保存（自动）", lambda: self.workflows.ios_stop_or_reboot(False, self._cancel_event))
 
     def _on_xnu_stop_reboot(self) -> None:
-        self._run_bg_task("停止并重启回 Android", lambda: self.workflows.xnu_stop_and_reboot(True, self._cancel_event))
+        self._run_bg_task("停止并重启回 Android（自动）", lambda: self.workflows.ios_stop_or_reboot(True, self._cancel_event))
 
     # --- Helpers ---
 
