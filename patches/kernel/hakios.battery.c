@@ -54,20 +54,7 @@ hakios_battery_temperature(void)
 	return battery_temperature_c;
 }
 
-/* Instantaneous battery power in milliwatts (negative or positive per firmware current sign). */
-int
-hakios_battery_power_mw(int *out_mv, int *out_ma, int *out_charging)
-{
-	int mv = battery_voltage_mv;
-	int ma = battery_current_ma;
-	int chg = battery_charging;
-
-	if (out_mv) *out_mv = mv;
-	if (out_ma) *out_ma = ma;
-	if (out_charging) *out_charging = chg;
-	if (mv <= 0) return 0;
-	return (int)(((int64_t)mv * (int64_t)ma) / 1000);
-}
+/* hakios_battery_power_mw() is defined below after BQ25970 telemetry globals. */
 
 SYSCTL_DECL(_kern_hakios);              /* the node is drivers/core/hakios.platform.c's: every driver hangs its sysctls there */
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -599,6 +586,32 @@ static int chg_west_gpio152 = -1;
 static int chg_west_gpio157 = -1;
 static int chg_target_icl_ma;
 static int chg_target_fcc_ma;
+
+/*
+ * Instantaneous power in milliwatts for the HUD.
+ * When the BQ25970 2:1 charge pump is actively charging, prefer its measured
+ * USB input power (VBUS * IBUS) over the battery-side net fuel-gauge reading,
+ * which reads low under high-voltage fast charging.
+ */
+int
+hakios_battery_power_mw(int *out_mv, int *out_ma, int *out_charging)
+{
+	int mv = battery_voltage_mv;
+	int ma = battery_current_ma;
+	int chg = battery_charging;
+
+	if (chg_bq_chg_en > 0 && chg_bq_vbus_mv >= 3000 && chg_bq_ibus_ma > 0) {
+		mv = chg_bq_vbus_mv;
+		ma = chg_bq_ibus_ma;
+		chg = 1;
+	}
+
+	if (out_mv) *out_mv = mv;
+	if (out_ma) *out_ma = ma;
+	if (out_charging) *out_charging = chg;
+	if (mv <= 0) return 0;
+	return (int)(((int64_t)mv * (int64_t)ma) / 1000);
+}
 
 /* PD 3.0 state */
 static int chg_pd_open;
