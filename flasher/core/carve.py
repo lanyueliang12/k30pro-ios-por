@@ -18,9 +18,11 @@ by the system, so a table saved at carve time is no longer the current tail.
 """
 from __future__ import annotations
 
+import os
 import re
 import struct
 import subprocess
+import uuid  # noqa: F401  # required by tools/userdata-carve.py under PyInstaller
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -156,6 +158,51 @@ def prepare_workdir(work: Path, log: LogCallback) -> None:
         log("INFO", f"清理上次划区留下的 {len(stale)} 个文件（会让预检拿旧数据比对）")
 
 
+def _data_mount_info(adb: str, serial: str) -> Tuple[str, str]:
+    """Return (device_basename, fstype) for the /data mount from /proc/mounts."""
+    rc, out = _run(adb, serial, "grep ' /data ' /proc/mounts 2>/dev/null")
+    if out.strip():
+        parts = out.strip().splitlines()[0].split()
+        if len(parts) >= 3:
+            return Path(parts[0]).name, parts[2]
+        if parts:
+            return Path(parts[0]).name, ""
+    return "", ""
+
+
+def _raise_if_non_plain_f2fs(adb: str, serial: str, sb: Path, mounted: str, fstype: str, log: LogCallback) -> None:
+    """Abort clearly if physical userdata is Metadata-encrypted or not plain f2fs."""
+    magic = b""
+    try:
+        magic = sb.read_bytes()[1024:1028]
+    except Exception:
+        pass
+    if magic == b"\x10\x20\xf5\xf2":
+        return
+
+    _, meta_prop = _run(adb, serial, "getprop ro.crypto.metadata.enabled 2>/dev/null")
+    meta_on = meta_prop.strip().lower() in ("1", "true", "yes")
+    if meta_on or mounted.startswith("dm-") or fstype == "f2fs":
+        mount_desc = mounted or "dm-*"
+        msg = (
+            f"检测到该系统 Metadata 进行了加密（/data 挂载在 {mount_desc}，物理 userdata 超级块非明文 f2fs），"
+            "无法进行无损划区，已安全退出（未改动任何分区）。"
+        )
+        log("ERR", msg)
+        raise CarveError(
+            msg + "\n\n说明：当前无损缩容与双系统划区仅支持未加密 Metadata 的明文 f2fs（如官方 MIUI/HyperOS）；"
+                  "若要在当前系统体验 iOS，请使用「RAM 临时刷（纯内存 zero-write）」，或刷回未开启 Metadata 加密的底包。"
+        )
+    if fstype:
+        msg = f"userdata 当前文件系统为 {fstype}（超级块非 f2fs 魔数），本工具的无损划区仅适用于 f2fs，已退出。"
+        log("ERR", msg)
+        raise CarveError(msg)
+    raise CarveError(
+        "userdata 不是明文 f2fs（超级块魔数不符），无法无损划区，已退出。\n"
+        "常见于开启了 Metadata 加密的第三方 ROM，或把 /data 格式化为 ext4 的系统。"
+    )
+
+
 def collect_metadata(adb: str, serial: str, work: Path, log: LogCallback) -> Dict[str, Path]:
     prepare_workdir(work, log)
     log("INFO", "读取分区表与 f2fs 元数据（只读）...")
@@ -183,41 +230,112 @@ def collect_metadata(adb: str, serial: str, work: Path, log: LogCallback) -> Dic
         raise CarveError("读 userdata 超级块失败：" + out.strip()[:200])
     _pull(adb, serial, "/data/local/tmp/.c-sb", sb)
 
-    # f2fs names its sysfs/procfs directory after the block device (sda34), not
-    # after the by-name link, so resolve the link first and take the target.
+    mounted, fstype = _data_mount_info(adb, serial)
+    _raise_if_non_plain_f2fs(adb, serial, sb, mounted, fstype, log)
+
+    node, seg = _f2fs_segment_info(adb, serial, sb, log)
+    (work / "segment_info-before.txt").write_text(seg, encoding="utf-8")
+    if seg:
+        log("OK", f"元数据就绪：GPT 头尾 + f2fs 超级块 + 段信息（{node}）")
+    else:
+        log("WARN", "元数据就绪：GPT 头尾 + f2fs 超级块（内核没开 CONFIG_F2FS_PROC_FS，"
+                    "跳过了尾部数据段的预检；缩容时由内核自行迁移数据）")
+    return {"head": head, "tail": tail, "sb": sb}
+
+
+def _f2fs_segment_info(adb: str, serial: str, sb: Path, log: LogCallback) -> Tuple[str, str]:
+    """Find /proc/fs/f2fs/<dev>/segment_info for userdata, or say why it is absent.
+
+    The directory is named after the block device f2fs is mounted on, which is
+    not always the device the by-name link points at: with metadata encryption
+    /data sits on a dm device, and every other f2fs mount (metadata, for one)
+    adds its own directory. An earlier version accepted only "a single entry",
+    so a second f2fs on the phone made it give up -- which is what people were
+    hitting.
+
+    The order below is by how directly each name is evidenced, and the last
+    resort picks the biggest segment_info, because userdata is by far the
+    largest f2fs on any phone that has more than one.
+    """
     rc, out = _run(adb, serial, "readlink -f /dev/block/by-name/userdata 2>/dev/null")
-    target = out.strip().splitlines()[-1].strip() if out.strip() else ""
-    if not target:
+    byname = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if not byname:
         rc, out = _run(adb, serial, "ls -l /dev/block/by-name/userdata")
         m = re.search(r"->\s*(\S+)", out)
-        target = m.group(1) if m else ""
-    node = Path(target).name if target else "sda34"
+        byname = m.group(1) if m else ""
+    byname = Path(byname).name
 
-    # The directory is the device name; some kernels expose it without the "sd"
-    # prefix, so try the exact name first and fall back to the only entry there.
-    seg = ""
-    for cand in (node, node.replace("sd", ""), ""):
-        path = f"/proc/fs/f2fs/{cand}/segment_info" if cand else None
-        if path is None:
-            rc, listing = _run(adb, serial, "ls /proc/fs/f2fs/")
-            dirs = [d for d in listing.split() if d and "/" not in d]
-            if len(dirs) != 1:
-                continue
-            path = f"/proc/fs/f2fs/{dirs[0]}/segment_info"
-            cand = dirs[0]
-        rc, out = _run(adb, serial, f"cat {path}")
+    # What /data is actually mounted from beats the by-name link: under metadata
+    # encryption these differ (dm-2 vs sda34), and f2fs names itself after the
+    # former.
+    rc, out = _run(adb, serial, "grep ' /data ' /proc/mounts 2>/dev/null")
+    mounted = ""
+    if out.strip():
+        first = out.strip().splitlines()[0].split()
+        if first:
+            mounted = Path(first[0]).name
+
+    rc, listing = _run(adb, serial, "ls /proc/fs/f2fs/ 2>/dev/null")
+    dirs = [d for d in listing.split() if d and "/" not in d]
+
+    if not dirs:
+        # Distinguish "f2fs has no procfs" from "not f2fs at all": the superblock
+        # is already on disk here, so its magic says which. f2fs puts it at
+        # offset 1024, not at 0.
+        magic = b""
+        try:
+            magic = sb.read_bytes()[1024:1028]
+        except Exception:
+            pass
+        if magic != b"\x10\x20\xf5\xf2":
+            raise CarveError(
+                "userdata 不是 f2fs（超级块魔数不符），这套划区方法只适用于 f2fs。\n"
+                "常见于把 /data 做成 ext4 的 ROM。"
+            )
+        # f2fs, but this kernel exposes no /proc/fs/f2fs. The segment table is a
+        # pre-flight check on which segments the cut would remove; without it the
+        # kernel still relocates what sits in the tail during F2FS_IOC_RESIZE_FS,
+        # so carry on with an empty file and let the shrink verify itself.
+        log("WARN", "这个内核没有 /proc/fs/f2fs（CONFIG_F2FS_PROC_FS 未开），"
+                    "跳过尾部数据段预检，缩容交给内核处理")
+        return "", ""
+
+    candidates = []
+    for name in (mounted, byname, byname.replace("sd", "")):
+        if name and name in dirs and name not in candidates:
+            candidates.append(name)
+
+    for name in candidates:
+        rc, out = _run(adb, serial, f"cat /proc/fs/f2fs/{name}/segment_info")
         if rc == 0 and len(out) > 1000:
-            seg = out
-            node = cand
-            break
-    if not seg:
-        raise CarveError(
-            "读不到 f2fs 段信息（/proc/fs/f2fs/*/segment_info 都不存在）。\n"
-            "这通常意味着 userdata 不是 f2fs，或手机不是 Android 状态。"
-        )
-    (work / "segment_info-before.txt").write_text(seg, encoding="utf-8")
-    log("OK", f"元数据就绪：GPT 头尾 + f2fs 超级块 + 段信息（{node}）")
-    return {"head": head, "tail": tail, "sb": sb}
+            if len(dirs) > 1:
+                log("INFO", f"/proc/fs/f2fs 下有 {len(dirs)} 个条目，已按挂载源选中 {name}")
+            return name, out
+
+    # Nothing matched by name: take the largest, which is userdata in practice.
+    best, best_len = "", 0
+    for name in dirs:
+        rc, size_out = _run(adb, serial, f"wc -c < /proc/fs/f2fs/{name}/segment_info 2>/dev/null")
+        try:
+            size = int(size_out.split()[0])
+        except (ValueError, IndexError):
+            size = 0
+        if size > best_len:
+            best, best_len = name, size
+    if best and best_len > 1000:
+        rc, out = _run(adb, serial, f"cat /proc/fs/f2fs/{best}/segment_info")
+        if rc == 0 and len(out) > 1000:
+            log("WARN", f"按名字没匹配上，已按体积选中 {best}（/proc/fs/f2fs 下有 {len(dirs)} 个）")
+            return best, out
+
+    raise CarveError(
+        "读不到 f2fs 段信息。现场情况：\n"
+        f"  /proc/fs/f2fs/ 里的条目：{', '.join(dirs) if dirs else '（空）'}\n"
+        f"  by-name/userdata → {byname or '（解析失败）'}\n"
+        f"  /data 挂载源     → {mounted or '（读不到 /proc/mounts）'}\n"
+        "每个条目的 segment_info 都读不出来，通常是 root 权限不完整，"
+        "或 SELinux 挡住了 /proc/fs/f2fs 的读取。请把这几行发出来。"
+    )
 
 
 def _run_carve_script(work: Path, size_gib: int) -> Tuple[int, str]:
@@ -235,7 +353,15 @@ def _run_carve_script(work: Path, size_gib: int) -> Tuple[int, str]:
     import runpy
     import sys as _sys
 
-    script = str(CARVE_SCRIPT)
+    meipass = getattr(_sys, "_MEIPASS", None)
+    if getattr(_sys, "frozen", False) and meipass:
+        bundled = Path(meipass) / "tools" / "userdata-carve.py"
+        if bundled.is_file():
+            script = str(bundled)
+        else:
+            script = str(CARVE_SCRIPT)
+    else:
+        script = str(CARVE_SCRIPT)
     argv = [script, str(work), str(size_gib)]
 
     def run_here() -> Tuple[int, str]:
@@ -247,8 +373,12 @@ def _run_carve_script(work: Path, size_gib: int) -> Tuple[int, str]:
                 try:
                     runpy.run_path(script, run_name="__main__")
                 except SystemExit as exc:
-                    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-                    return code, buf.getvalue()
+                    if isinstance(exc.code, int):
+                        return exc.code, buf.getvalue()
+                    if exc.code is None:
+                        return 0, buf.getvalue()
+                    buf.write(str(exc.code) + "\n")
+                    return 1, buf.getvalue()
             return 0, buf.getvalue()
         finally:
             _sys.argv = old_argv
@@ -269,8 +399,14 @@ def _run_carve_script(work: Path, size_gib: int) -> Tuple[int, str]:
             )
         return run_here()
 
-    q = _hidden([_sys.executable, *argv],
-                       capture_output=True, text=True, timeout=180)
+    # Pin the child's encoding rather than inheriting the locale: the script
+    # prints paths that may be Chinese, and a GBK parent decoding UTF-8 output
+    # dies in the reader thread with UnicodeDecodeError before the exit code is
+    # even known.
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    q = _hidden([_sys.executable, *argv], capture_output=True, text=True,
+                timeout=180, encoding="utf-8", errors="replace", env=env)
     if q.returncode != 0 and "ModuleNotFoundError" in (q.stderr or ""):
         return run_here()
     return q.returncode, (q.stdout or "") + (q.stderr or "")
@@ -472,21 +608,52 @@ def android_release(adb: str, serial: str) -> int:
         return 0
 
 
-def find_temp_recovery(app_dir: Path) -> Optional[Path]:
-    """A third-party recovery to boot from RAM, if one ships with the tool.
+def _boot_os_major(path: Path) -> int:
+    """Return Android boot header major os_version (0 if absent/unreadable)."""
+    import struct
 
-    Matched by content, not by name: any image whose ramdisk carries TWRP is
-    usable, whatever it is called.
+    try:
+        with path.open("rb") as f:
+            head = f.read(64)
+        if len(head) < 48 or head[:8] != b"ANDROID!":
+            return 0
+        os_ver, = struct.unpack_from("<I", head, 44)
+        return ((os_ver >> 11) >> 14) & 0x7F
+    except Exception:
+        return 0
+
+
+def is_a17_fbev2_recovery(path: Path) -> bool:
+    """True for the A17 FBEv2 TWRP build (Android 11+ / wrappedkey)."""
+    low = path.name.lower()
+    if "a17" in low or "fbev2" in low:
+        return True
+    return _boot_os_major(path) >= 17
+
+
+def find_temp_recovery(app_dir: Path, android_ver: int = 0) -> Optional[Path]:
+    """Select a third-party recovery in images\\ matched to the phone's Android version.
+
+    Android < 11 uses the legacy recovery (e.g. twrp-lmi.img); Android >= 11 (or
+    when version is unknown) prefers the A17 FBEv2 recovery, falling back to
+    whatever valid recovery is present if only one exists.
     """
     img_dir = app_dir / "images"
     if not img_dir.is_dir():
         return None
+    candidates: List[Path] = []
     for p in sorted(img_dir.glob("*.img")):
         if p.stat().st_size < 8 * 1024 * 1024:
             continue
         if is_recovery_image(p):
-            return p
-    return None
+            candidates.append(p)
+    if not candidates:
+        return None
+    newer = [p for p in candidates if is_a17_fbev2_recovery(p)]
+    legacy = [p for p in candidates if not is_a17_fbev2_recovery(p)]
+    if 0 < android_ver < 11:
+        return legacy[0] if legacy else newer[0]
+    return newer[0] if newer else legacy[0]
 
 
 def is_recovery_image(path: Path) -> bool:
@@ -591,7 +758,12 @@ def grow_data(fastboot: str, adb: str, serial: str, recovery: Path,
 
     script = Path("/tmp") / "grow-data.sh"
     import tempfile
-    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as f:
+    # newline="\n" is required: the default translation turns every line ending
+    # into CRLF on Windows, and the device's ash then sees a stray \r at the end
+    # of each line -- a blank line becomes "not found", and `do\r` is a syntax
+    # error that aborts the script before it ever unmounts anything.
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False,
+                                     encoding="utf-8", newline="\n") as f:
         f.write(GROW_SCRIPT)
         local = f.name
     _hidden([adb, "-s", serial, "push", local, "/tmp/grow-data.sh"],
@@ -606,6 +778,8 @@ def grow_data(fastboot: str, adb: str, serial: str, recovery: Path,
             log("INFO", line.strip()[:200])
     if "REFUSE: /data still mounted" in out:
         raise CarveError("无法卸载 /data，扩容未执行（数据未改动）")
+    if q.returncode != 0:
+        log("WARN", f"resize.f2fs 返回异常退出码 {q.returncode}，重启后将复核分区大小")
 
     log("INFO", "重启回 Android 并复核...")
     _hidden([adb, "-s", serial, "reboot"], timeout=30)
@@ -613,9 +787,10 @@ def grow_data(fastboot: str, adb: str, serial: str, recovery: Path,
         raise CarveError("从 recovery 重启后 Android 未起来，请手动检查")
 
     rc, df = _run(adb, serial, "df -h /data")
-    rc2, sb = _run(adb, serial, "cat /sys/class/block/sda34/size")
     log("INFO", (df.strip().splitlines()[-1] if df.strip() else "df 无输出")[:160])
-    return "!" not in df
+    if q.returncode != 0:
+        return data_matches_partition(adb, serial)
+    return bool(df.strip()) and "!" not in df and data_matches_partition(adb, serial)
 
 
 def _wait_adb_any(adb: str, log: LogCallback, timeout: float) -> bool:
@@ -641,11 +816,40 @@ def _wait_android_boot(adb: str, serial: str, log: LogCallback, timeout: float) 
     return False
 
 
+def data_matches_partition(adb: str, serial: str) -> bool:
+    """True when /data already fills its partition.
+
+    Compares the f2fs block count with the partition size in 4 KB blocks. Used to
+    decide whether a recovery boot is needed at all: the boot-time fsck.f2fs
+    grows the filesystem when the partition is larger than it, so on some phones
+    there is nothing left for the tool to do.
+    """
+    rc, out = _run(adb, serial, "df -k /data 2>/dev/null | tail -1")
+    if rc != 0 or not out.strip():
+        return False
+    parts = out.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return False
+    fs_kb = int(parts[1])
+
+    rc, out = _run(adb, serial, "cat /sys/class/block/sda34/size 2>/dev/null")
+    if rc != 0 or not out.strip().isdigit():
+        return False
+    part_kb = int(out.strip()) * 512 // 1024
+
+    # f2fs reserves sections for metadata, so the usable size is a little under
+    # the partition. Within 2% is "it was grown"; 162 G vs 226 G is 28% apart.
+    if part_kb <= 0:
+        return False
+    ratio = fs_kb / part_kb
+    return ratio >= 0.97
+
+
 def can_grow_data(adb: str, serial: str) -> Tuple[bool, str]:
     """Whether /data can be grown back here, and why not when it cannot."""
-    rec = find_temp_recovery(APP_DIR)
+    rel = android_release(adb, serial)
+    rec = find_temp_recovery(APP_DIR, rel)
     if rec is None:
-        rel = android_release(adb, serial)
         return False, (
             "没有随包附带可用的第三方 recovery，无法卸载 /data，因此不能扩容。\n"
             f"当前 Android {rel}。空间已在分区表层面归还，文件系统仍是旧大小。\n"
@@ -658,7 +862,8 @@ def can_grow_data(adb: str, serial: str) -> Tuple[bool, str]:
         part_gib = sectors * 512 / 1024 ** 3
     except Exception:
         part_gib = 0.0
-    return True, f"可用 recovery：{rec.name}；userdata 分区 {part_gib:.1f} GiB"
+    ver_note = f"Android {rel}" if rel > 0 else "Android 未知版本"
+    return True, f"{ver_note}，可用 recovery：{rec.name}；userdata 分区 {part_gib:.1f} GiB"
 
 
 def verify_table(adb: str, serial: str, work: Path, log: LogCallback) -> bool:

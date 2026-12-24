@@ -290,7 +290,7 @@ def dump(adb: Path, serial: str, dest_dir: Path, label: str) -> Tuple[Path, Path
         return (q.stdout or "") + (q.stderr or "")
 
     def grab(bs: int, skip: int, count: int, remote: str, local: Path) -> None:
-        out = sh(f"dd if=/dev/block/sda of={remote} bs={bs} skip={skip} count={count}")
+        out = sh(f"dd if=/dev/block/sda of={remote} bs={bs} skip={skip} count={count} && chmod 644 {remote}")
         if "records out" not in out:
             raise GptError(f"dd 失败（bs={bs} skip={skip}）：{out.strip()[:200]}")
         q = _hidden([str(adb), "-s", serial, "pull", remote, str(local)],
@@ -302,7 +302,7 @@ def dump(adb: Path, serial: str, dest_dir: Path, label: str) -> Tuple[Path, Path
     # Read the primary header to learn the disk's LBA unit and where the backup is.
     # 32 KB from the start covers the protective MBR, the header and the table
     # under either sector unit, so the probe does not depend on guessing first.
-    probe_remote = "/sdcard/.gpt_probe.bin"
+    probe_remote = "/data/local/tmp/.gpt_probe.bin"
     grab(512, 0, 64, probe_remote, dest_dir / ".probe.bin")
     probe = (dest_dir / ".probe.bin").read_bytes()
     sig = probe.find(b"EFI PART")

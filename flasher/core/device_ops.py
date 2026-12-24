@@ -36,7 +36,16 @@ LogCallback = Callable[[str, str], None]
 ProgressCallback = Callable[[int, str], None]
 
 XNU_LOADER_SERIAL = "xnuloader"
+# iOS gadget USB identities that are not adb/fastboot (2026-12-17):
+USB_CONSOLE_VID = 0x1209
+USB_CONSOLE_PID = 0x0001   # CDC-ACM console alone (usbfinal3 / usb=5)
+USB_MTP_PID = 0x0003       # composite CDC-ACM (MI 00) + MTP (MI 02), "K30 Pro (iOS)"
+USB_IOS_MODES = ("usb_console", "usb_mtp")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Temporary RAM boots stage everything over fastboot, so they never need root on the
+# Android side -- only an unlocked bootloader (checked once in stock fastboot).
+RAM_TEMP_MODES = ("ram_pure", "ram_fast")
 
 # The plain K30 Pro reports ro.product.device = lmi, the Zoom Edition = lmipro; stock
 # fastboot answers "lmi" for both, so both names have to be accepted.
@@ -121,6 +130,8 @@ class DeviceSnapshot:
     android_version: str = ""
     has_root: Optional[bool] = None
     has_darwin: Optional[bool] = None
+    usb_console_port: str = ""   # present COM port of VID 1209:PID 0001
+    usb_mtp_port: str = ""       # present COM port of VID 1209:PID 0003 (composite MTP + console)
     summary_text: str = "未检测到设备"
 
 
@@ -177,7 +188,44 @@ def parse_fastboot_devices(output: str) -> List[Tuple[str, str]]:
     return devices
 
 
-def probe_devices(paths: PathManager, deep_android: bool = False) -> DeviceSnapshot:
+def _present_serial_ports() -> List[object]:
+    """Present Windows COM ports via pyserial (optional; empty on failure)."""
+    try:
+        from serial.tools import list_ports
+    except Exception:
+        return []
+    try:
+        return list(list_ports.comports())
+    except Exception:
+        return []
+
+
+def _probe_usb_ios_ports() -> Dict[str, str]:
+    """COM ports of the iOS USB gadget modes that are present right now.
+
+    Two identities:
+      * 1209:0001  CDC-ACM console alone  -> {"console": "COM7"}
+      * 1209:0003  composite CDC-ACM + MTP -> {"mtp": "COM10"} (MTP side is "K30 Pro (iOS)")
+
+    pyserial's list_ports only reports ports present now (the Enum\\USB registry key
+    outlives an unplugged device), and PortInfo carries vid/pid on Windows.
+    """
+    found: Dict[str, str] = {}
+    for p in _present_serial_ports():
+        vid = getattr(p, "vid", None)
+        pid = getattr(p, "pid", None)
+        hwid = (getattr(p, "hwid", "") or "").upper()
+        device = getattr(p, "device", "") or ""
+        if not device:
+            continue
+        if (vid == USB_CONSOLE_VID and pid == USB_CONSOLE_PID) or "VID:PID=1209:0001" in hwid:
+            found.setdefault("console", device)
+        elif (vid == USB_CONSOLE_VID and pid == USB_MTP_PID) or "VID:PID=1209:0003" in hwid:
+            found.setdefault("mtp", device)
+    return found
+
+
+def probe_devices(paths: PathManager, deep_android: bool = False, probe_root: bool = True) -> DeviceSnapshot:
     """Poll adb and fastboot device lists non-intrusively."""
     snap = DeviceSnapshot()
     adb = paths.resolve("adb")
@@ -197,6 +245,10 @@ def probe_devices(paths: PathManager, deep_android: bool = False) -> DeviceSnaps
     fb_other = [d for d in snap.fastboot_devices if d[0].lower() != XNU_LOADER_SERIAL]
     adb_online = [d for d in snap.adb_devices if d[1] == "device"]
 
+    usb_ports = _probe_usb_ios_ports()
+    snap.usb_console_port = usb_ports.get("console", "")
+    snap.usb_mtp_port = usb_ports.get("mtp", "")
+
     if xnu:
         snap.mode = "xnuloader"
         snap.serial = xnu[0][0]
@@ -212,19 +264,26 @@ def probe_devices(paths: PathManager, deep_android: bool = False) -> DeviceSnaps
         if deep_android and adb.path:
             _, prod = _run_quick([str(adb.path), "-s", snap.serial, "shell", "getprop", "ro.product.device"])
             _, ver = _run_quick([str(adb.path), "-s", snap.serial, "shell", "getprop", "ro.build.version.release"])
-            rc_su, out_su = _run_quick([str(adb.path), "-s", snap.serial, "shell", "su", "-c", "id"])
-            rc_dw, out_dw = _run_quick(
-                [str(adb.path), "-s", snap.serial, "shell", "su", "-c", "ls -l /dev/block/by-name/darwin"]
-            )
             snap.product = prod.strip()
             snap.android_version = ver.strip()
-            snap.has_root = rc_su == 0 and "uid=0" in out_su
-            snap.has_darwin = rc_dw == 0 and "darwin" in out_dw
+            if probe_root:
+                rc_su, out_su = _run_quick([str(adb.path), "-s", snap.serial, "shell", "su", "-c", "id"])
+                rc_dw, out_dw = _run_quick(
+                    [str(adb.path), "-s", snap.serial, "shell", "su", "-c", "ls -l /dev/block/by-name/darwin"]
+                )
+                snap.has_root = rc_su == 0 and "uid=0" in out_su
+                snap.has_darwin = rc_dw == 0 and "darwin" in out_dw
     elif snap.adb_devices:
         serial, state = snap.adb_devices[0]
         snap.mode = "android_auth"
         snap.serial = serial
         snap.summary_text = f"ADB 未授权/离线 ({serial}: {state})"
+    elif snap.usb_mtp_port:
+        snap.mode = "usb_mtp"
+        snap.summary_text = f"iOS 运行中 · USB 串口 + MTP（{snap.usb_mtp_port}）"
+    elif snap.usb_console_port:
+        snap.mode = "usb_console"
+        snap.summary_text = f"iOS 运行中 · USB 串口 Console（{snap.usb_console_port}）"
     else:
         snap.mode = "disconnected"
         snap.summary_text = "未检测到设备（请开启 USB 调试或进入 Fastboot）"
@@ -498,7 +557,20 @@ class FlasherWorkflows:
     def _require_assets(self, mode: str) -> Dict[str, Path]:
         ok, errors, resolved = self.paths.validate_mode(mode)
         if not ok:
-            raise CommandError("资源校验失败：\n" + "\n".join(f"• {e}" for e in errors))
+            hint = ""
+            # The stock images are not shipped any more: they were one phone's
+            # firmware, and restoring another phone from them is how a restore
+            # turns into a brick. Say what to do, not just what is missing.
+            if mode == "restore_stock" and getattr(resolved.get("stock_recovery"), "path", None) is None:
+                hint = (
+                    "\n原厂镜像要从你自己的手机读，安装包不自带（那是别人的固件，"
+                    "刷到你的机器上可能开不了机）。\n"
+                    "做法：手机正常开机、连上 USB 调试、授予 root，然后点「高级与维护」里的"
+                    "「备份原厂分区」；镜像会存进 backups\\latest，之后就能还原。"
+                )
+            raise CommandError(
+                "资源校验失败：\n" + "\n".join(f"• {e}" for e in errors) + hint
+            )
         return {k: v.path for k, v in resolved.items() if v.path is not None}
 
     def inspect_device(self) -> DeviceSnapshot:
@@ -531,9 +603,15 @@ class FlasherWorkflows:
             if fb:
                 _, scr_out = _run_quick([str(fb), "-s", XNU_LOADER_SERIAL, "getvar", "screen"])
                 self.logger.log("INFO", f"XNU Loader 在线：{scr_out.splitlines()[0] if scr_out else 'ready'}")
+        elif snap.mode == "usb_mtp":
+            self.logger.log("INFO", f"iOS 运行中：USB MTP + 串口 Console（{snap.usb_mtp_port}）——这是 iOS 的文件传输/调试 USB 模式，不是刷机模式。")
+        elif snap.mode == "usb_console":
+            self.logger.log("INFO", f"iOS 运行中：USB 串口 Console（{snap.usb_console_port}）——这是 iOS 的调试 USB 模式，不是刷机模式。")
         return snap
 
-    def _verify_android_lmi(self, adb_exe: Path, serial: str, require_darwin: bool = False) -> bool:
+    def _verify_android_lmi(
+        self, adb_exe: Path, serial: str, require_darwin: bool = False, require_root: bool = True
+    ) -> bool:
         """Verify connected Android device is lmi and optionally check darwin/root."""
         rc, prod = _run_quick([str(adb_exe), "-s", serial, "shell", "getprop", "ro.product.device"])
         device_codename = prod.strip()
@@ -542,14 +620,24 @@ class FlasherWorkflows:
                 f"机型不匹配！当前设备为 '{device_codename}'，本工具仅支持 {CODENAME_TEXT}。"
             )
 
-        rc_su, out_su = _run_quick([str(adb_exe), "-s", serial, "shell", "su", "-c", "id"])
-        has_root = rc_su == 0 and "uid=0" in out_su
-
-        rc_dw, out_dw = _run_quick(
-            [str(adb_exe), "-s", serial, "shell", "su", "-c", "ls /dev/block/by-name/darwin"]
-        )
-        has_darwin = rc_dw == 0 and "darwin" in out_dw and "No such file" not in out_dw
-        if require_darwin and not has_root:
+        has_root = False
+        has_darwin = False
+        if require_root:
+            rc_su, out_su = _run_quick([str(adb_exe), "-s", serial, "shell", "su", "-c", "id"])
+            has_root = rc_su == 0 and "uid=0" in out_su
+            rc_dw, out_dw = _run_quick(
+                [str(adb_exe), "-s", serial, "shell", "su", "-c", "ls /dev/block/by-name/darwin"]
+            )
+            has_darwin = rc_dw == 0 and "darwin" in out_dw and "No such file" not in out_dw
+        if not has_darwin:
+            # Temporary RAM boot must not touch `su` at all (no root prompt, no gate).
+            # The by-name symlink is normally readable as plain shell, so this is the
+            # only path a non-rooted phone takes.
+            rc_ls, out_ls = _run_quick(
+                [str(adb_exe), "-s", serial, "shell", "ls", "/dev/block/by-name/darwin"]
+            )
+            has_darwin = rc_ls == 0 and "darwin" in out_ls and "No such file" not in out_ls
+        if require_root and require_darwin and not has_root:
             # Stop here rather than halfway through an upload: without root nothing below
             # can check the partition, let alone create it.
             raise CommandError(
@@ -557,6 +645,11 @@ class FlasherWorkflows:
                 "请先在手机上安装 KernelSU 或 Magisk 并授予 root，再重新执行。"
             )
         if require_darwin and not has_darwin:
+            if not require_root:
+                raise CommandError(
+                    "没看到 /dev/block/by-name/darwin 分区（临时模式不查 root，plain shell 的目录列表里也没有它）。\n"
+                    "「从 darwin 启动」依赖已划分的 darwin 分区；请确认分区已存在，或改用「临时试用（纯内存）」。"
+                )
             raise CommandError(
                 "未检测到 /dev/block/by-name/darwin 分区！请先划分 UFS darwin 分区（见「划分 darwin 分区」），"
                 "再执行储存长期刷。"
@@ -631,12 +724,47 @@ class FlasherWorkflows:
 
         return wait_until(_find, timeout, "Android 系统启动完成并上线 ADB", self.logger, cancel_event, poll_interval=2.0)
 
+    def _wait_system_settled(
+        self,
+        adb_exe: Path,
+        serial: str,
+        cancel_event: Optional[threading.Event] = None,
+        timeout: float = 60.0,
+    ) -> None:
+        """Give Android a moment after boot_completed before touching block devices.
+
+        `sys.boot_completed=1` means the framework came up, not that it stopped
+        starting things. Reading /dev/block right then is what produced the
+        intermittent "Permission denied": the same command worked a minute later
+        and failed again on the next attempt.
+
+        Waiting for `init.svc.bootanim=stopped` plus a couple of quiet checks is
+        the cheap approximation of "the phone has settled".
+        """
+        started = time.monotonic()
+        quiet = 0
+        while time.monotonic() - started < timeout:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            rc, out = _run_quick(
+                [str(adb_exe), "-s", serial, "shell",
+                 "getprop init.svc.bootanim; getprop sys.boot_completed"],
+                timeout=6.0,
+            )
+            lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
+            done = len(lines) >= 2 and lines[0] in ("stopped", "") and lines[1] == "1"
+            quiet = quiet + 1 if done else 0
+            if quiet >= 2:
+                return
+            time.sleep(2)
+
     def _enter_stock_fastboot(
         self,
         adb_exe: Optional[Path],
         fb_exe: Path,
         cancel_event: Optional[threading.Event],
         require_darwin: bool = False,
+        require_root: bool = True,
     ) -> str:
         """Return stock MIUI fastboot serial, rebooting from Android ADB if needed."""
         snap = probe_devices(self.paths)
@@ -646,7 +774,9 @@ class FlasherWorkflows:
         if snap.mode == "android":
             if adb_exe is None:
                 raise CommandError("缺少 adb.exe，无法从 Android 自动重启到 Fastboot。")
-            self._verify_android_lmi(adb_exe, snap.serial, require_darwin=require_darwin)
+            self._verify_android_lmi(
+                adb_exe, snap.serial, require_darwin=require_darwin, require_root=require_root
+            )
             stream_subprocess(
                 [str(adb_exe), "-s", snap.serial, "reboot", "bootloader"],
                 self.logger,
@@ -664,12 +794,17 @@ class FlasherWorkflows:
             if self._loader_answers(fb_exe):
                 raise CommandError(
                     "当前设备在 XNU Loader 里，它不能刷写 recovery 分区。\n"
-                    "请按住【音量下 + 电源】约 10 秒重启到小米 Fastboot（不应仍显示 xnuloader），再重新执行。"
+                    "请按住【音量下 + 电源】约 10 秒重启到小米 Fastboot（应显示为 fastboot 模式的一个设备），再重新执行。"
                 )
             raise CommandError(
                 "XNU Loader 已无响应：USB 还能看到 xnuloader，但所有命令都失败（no link）。\n"
                 "请长按【电源键】约 15 秒强制断电，再开机回到 Android；"
                 "若仍进入加载器，请按住【音量下 + 电源】进小米 Fastboot。"
+            )
+        if snap.mode in USB_IOS_MODES:
+            raise CommandError(
+                "手机正在运行 iOS（USB 串口/MTP 模式），不是 Fastboot。"
+                "请重启到 Xiaomi Fastboot（音量下 + 电源）后再试。"
             )
         raise CommandError("未检测到手机连接，请连接 USB 并进入 Android (开启调试) 或 Fastboot 模式。")
 
@@ -682,6 +817,46 @@ class FlasherWorkflows:
         """True while the loader is still listed by `fastboot devices`."""
         rc, out = _run_quick([str(fb_exe), "devices"], timeout=6.0)
         return rc == 0 and XNU_LOADER_SERIAL in out
+
+    def _run_with_heartbeat(
+        self,
+        cmd: List[str],
+        tag: str,
+        label: str,
+        cancel_event: Optional[threading.Event] = None,
+        timeout: float = 360.0,
+        interval: float = 5.0,
+    ) -> None:
+        """Run a blocking loader command and log that it is still alive.
+
+        write-darwin moves a 2.6 GB image from RAM into flash and stays quiet for
+        about two and a half minutes; without a heartbeat that is indistinguishable
+        from a hang. Same shape as _stage_with_retry's ticker on purpose: five
+        seconds, elapsed only, no invented speed or byte counts.
+        """
+        started = time.monotonic()
+        stop_ticker = threading.Event()
+
+        def ticker() -> None:
+            while not stop_ticker.wait(interval):
+                elapsed = time.monotonic() - started
+                self.logger.log("PROG", f"[{tag}] {label}… 已用 {elapsed:.0f}s")
+
+        thread = threading.Thread(target=ticker, daemon=True)
+        thread.start()
+        try:
+            stream_subprocess(
+                cmd,
+                self.logger,
+                cancel_event,
+                timeout=timeout,
+                tag=tag,
+            )
+        finally:
+            stop_ticker.set()
+            thread.join(timeout=1.0)
+        elapsed = time.monotonic() - started
+        self.logger.log("OK", f"[{tag}] 完成，用时 {elapsed:.1f}s")
 
     def _stage_with_retry(
         self,
@@ -759,6 +934,7 @@ class FlasherWorkflows:
         boot_cam_img: Path,
         cancel_event: Optional[threading.Event],
         require_darwin: bool = False,
+        require_root: bool = True,
     ) -> str:
         """Ensure device reaches xnuloader (`fastboot -s xnuloader`) via RAM `fastboot boot`."""
         snap = probe_devices(self.paths)
@@ -771,7 +947,9 @@ class FlasherWorkflows:
             self.logger.log("OK", "设备已处于 XNU Loader，跳过引导步骤")
             return snap.serial
 
-        fb_serial = self._enter_stock_fastboot(adb_exe, fb_exe, cancel_event, require_darwin=require_darwin)
+        fb_serial = self._enter_stock_fastboot(
+            adb_exe, fb_exe, cancel_event, require_darwin=require_darwin, require_root=require_root
+        )
         stream_subprocess(
             [str(fb_exe), "-s", fb_serial, "boot", str(boot_cam_img)],
             self.logger,
@@ -965,6 +1143,119 @@ class FlasherWorkflows:
             return False, "需要手机回到 Android 才能判断"
         return carve.can_grow_data(str(adb), snap.serial)
 
+    def _reboot_fastboot_to_android(
+        self,
+        fb: Path,
+        adb: Path,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+    ) -> str:
+        """Take a phone that is in fastboot back into Android and wait for it.
+
+        Returns the adb serial. Raises when Android never comes up, because every
+        step that needs it -- backup, snapshot, carve -- would be skipped next.
+        """
+        serials = []
+        rc, out = _run_quick([str(fb), "devices"], timeout=6.0)
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == "fastboot":
+                    serials.append(parts[0])
+        if not serials:
+            raise CommandError("手机不在 Fastboot 模式，无法自动重启进 Android。")
+        target = serials[0]
+        self.logger.log("INFO", f"手机在 Fastboot（{target}），先重启进 Android 再继续...")
+        if progress_cb:
+            progress_cb(3, "重启进入 Android...")
+        _run_quick([str(fb), "-s", target, "reboot"], timeout=20.0)
+        # A cold reboot takes a while; the wait itself reports progress.
+        return self._wait_android_adb(adb, cancel_event, timeout=300.0)
+
+    def _ensure_android(
+        self,
+        adb: Path,
+        fb: Path,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+    ) -> str:
+        """Return an Android serial, rebooting out of fastboot when needed."""
+        snap = probe_devices(self.paths, deep_android=True)
+        if snap.mode == "android":
+            return snap.serial
+        if snap.mode == "fastboot":
+            return self._reboot_fastboot_to_android(fb, adb, cancel_event, progress_cb)
+        if snap.mode in USB_IOS_MODES:
+            raise CommandError(
+                "手机正在运行 iOS（USB 串口/MTP 模式），不是 Android。"
+                "请重启到 Android（打开 USB 调试）后再试。"
+            )
+        raise CommandError(
+            "手机既不在 Android 也不在 Fastboot。请正常开机进系统并打开 USB 调试后再试。"
+        )
+
+    def _wait_root_can_read_blocks(
+        self,
+        adb: Path,
+        serial: str,
+        cancel_event: Optional[threading.Event] = None,
+        timeout: float = 120.0,
+        steady: int = 3,
+    ) -> bool:
+        """Wait until root reads a partition *repeatedly*, not just once.
+
+        A single successful read is not enough. On this phone the block devices
+        become readable a moment before they stay readable: a probe passed, the
+        backup started 0.4 s later, and all four partitions came back
+        "Permission denied" -- the run stopped with no restore point.
+
+        So the gate is `steady` consecutive successes, each a fresh `su` process,
+        which is what the backup does anyway. Anything less and the caller is
+        left guessing whether the next call will work.
+        """
+        started = time.monotonic()
+        probe = "/data/local/tmp/.rootprobe.bin"
+        streak = 0
+        attempts = 0
+
+        def one_probe() -> bool:
+            rc, out = _run_quick(
+                [str(adb), "-s", serial, "shell", "su", "-c",
+                 f"dd if=/dev/block/by-name/boot of={probe} bs=512 count=1 2>/dev/null; "
+                 f"wc -c < {probe} 2>/dev/null; rm -f {probe}"],
+                timeout=20.0,
+            )
+            for line in out.splitlines():
+                digits = line.strip()
+                if digits.isdigit() and int(digits) >= 512:
+                    return True
+            return False
+
+        while time.monotonic() - started < timeout:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FlashCancelled("已取消")
+            attempts += 1
+            if one_probe():
+                streak += 1
+                if streak >= steady:
+                    self.logger.log(
+                        "OK", f"root 连续 {streak} 次读取正常（共试 {attempts} 次）"
+                    )
+                    return True
+            else:
+                if streak:
+                    self.logger.log(
+                        "INFO", f"读分区又失败了（第 {attempts} 次），继续等 root 稳定"
+                    )
+                streak = 0
+            time.sleep(2)
+
+        self.logger.log(
+            "WARN",
+            f"等了 {int(timeout)} 秒，root 仍未能稳定读取分区（最后一次连续成功 {streak} 次）",
+        )
+        return False
+
     def backup_stock_partitions(
         self,
         cancel_event: Optional[threading.Event] = None,
@@ -978,11 +1269,29 @@ class FlasherWorkflows:
 
         snap = probe_devices(self.paths, deep_android=True)
         if snap.mode != "android":
-            self.logger.log("WARN", "当前不在 Android ADB 模式，跳过自动备份。")
-            return None
+            # Not a warning any more: without the stock images there is nothing
+            # to restore to, so the caller has to decide, not be told "skipped".
+            raise CommandError(
+                "备份原厂分区需要在 Android 下进行，当前不在 Android 模式。\n"
+                "这是刷机前的必要步骤：安装包不自带原厂镜像，跳过后就无法「一键还原」。"
+            )
         if not snap.has_root:
-            self.logger.log("WARN", "Android 未授予 Root (su) 权限，跳过自动分区备份。")
-            return None
+            raise CommandError(
+                "备份原厂分区需要 root。请在手机上授予 root 权限后重试。\n"
+                "安装包不自带原厂镜像，没有备份就无法「一键还原」。"
+            )
+
+        self.logger.log("INFO", "等待系统稳定（刚开机时读分区会时好时坏）...")
+        self._wait_system_settled(Path(str(adb.path)), snap.serial, cancel_event)
+
+        self.logger.log("INFO", "确认 root 可以实际读取分区...")
+        if not self._wait_root_can_read_blocks(Path(str(adb.path)), snap.serial, cancel_event):
+            raise CommandError(
+                "root 能应答，但读不了分区（Permission denied）。\n"
+                "手机可能刚重启，root 服务还没就绪：等 10 秒再试一次即可。\n"
+                "没有原厂备份就还原不了，所以这里不继续。"
+            )
+        self.logger.log("OK", "root 读取正常，开始备份")
 
         serial = snap.serial
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1008,7 +1317,7 @@ class FlasherWorkflows:
             if suffix:
                 src_candidates.insert(0, f"/dev/block/by-name/{part}{suffix}")
 
-            remote_tmp = f"/sdcard/.k30_bak_{part}.img"
+            remote_tmp = f"/data/local/tmp/.k30_bak_{part}.img"
             dumped = False
             last_reason = ""
             # Right after a reboot the root shell answers before /dev/block is
@@ -1030,7 +1339,14 @@ class FlasherWorkflows:
                                 "shell",
                                 "su",
                                 "-c",
-                                f"test -e {blk} && dd if={blk} of={remote_tmp} bs=4096",
+                                # No `test -e` in front: that stat runs in the
+                                # shell's context, which baseband_guard blocks,
+                                # so it returns non-zero and `&&` short-circuits
+                                # before dd ever starts -- while the error still
+                                # reads like dd failed. dd reports a missing
+                                # partition by itself, so the guard was not
+                                # buying anything.
+                                f"dd if={blk} of={remote_tmp} bs=4096 && chmod 644 {remote_tmp}",
                             ],
                             self.logger,
                             cancel_event,
@@ -1055,8 +1371,12 @@ class FlasherWorkflows:
                     time.sleep(2.0)
 
             if not dumped:
-                self.logger.log("WARN", f"未能备份分区 {part}：{last_reason or '读取失败'}")
-                continue
+                # Stopping here is deliberate. A half backup is worse than none:
+                # the user would believe a restore point exists.
+                raise CommandError(
+                    f"备份分区 {part} 失败：{last_reason or '读取失败'}\n"
+                    "没有完整的原厂备份就无法还原，因此本次刷机已停止，手机未被改动。"
+                )
 
             local_file = bak_dir / f"{part}.img"
             stream_subprocess(
@@ -1178,7 +1498,10 @@ class FlasherWorkflows:
         self.logger.log("INFO", "=== 启动 [RAM 临时刷 · 纯内存零写入模式 (oem run 61)] ===")
         self.logger.log("INFO", "提示：本模式绝不写入手机存储，重启后自动回到 Android。")
 
-        self._enter_xnuloader(adb_exe, fb_exe, assets["boot_cam"], cancel_event, require_darwin=False)
+        self._enter_xnuloader(
+            adb_exe, fb_exe, assets["boot_cam"], cancel_event,
+            require_darwin=False, require_root=False,
+        )
 
         if progress_cb:
             progress_cb(25, "上传 system.apfs 到内存 (约 2.8GB，耗时约 50-80s)...")
@@ -1224,6 +1547,15 @@ class FlasherWorkflows:
             progress_cb(100, "纯内存 iOS 已启动！")
         self.logger.log("OK", "纯内存 iOS 引导命令已发送！手机屏幕即将进入 iOS，拔掉电源或长按重启即可回到 Android。")
 
+    def _sync_loader_time(self, fb_exe: Path) -> None:
+        """Best-effort sync host UTC epoch to xnuloader via `oem set-time`."""
+        try:
+            r = _run_quick([str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "set-time", str(int(time.time()))], timeout=5.0)
+            if r.returncode == 0:
+                self.logger.log("INFO", "已同步主机 UTC 时间至 XNU Loader (boot-epoch)")
+        except Exception:
+            pass
+
     def run_ram_fast(
         self,
         cancel_event: Optional[threading.Event] = None,
@@ -1238,7 +1570,10 @@ class FlasherWorkflows:
             progress_cb(10, "进入 XNU Loader (快速调试模式)...")
         self.logger.log("INFO", "=== 启动 [RAM 临时刷 · 快速调试模式 (oem run 64)] ===")
 
-        self._enter_xnuloader(adb_exe, fb_exe, assets["boot_cam"], cancel_event, require_darwin=True)
+        self._enter_xnuloader(
+            adb_exe, fb_exe, assets["boot_cam"], cancel_event,
+            require_darwin=True, require_root=False,
+        )
 
         if progress_cb:
             progress_cb(45, "上传 cam-open.apfs...")
@@ -1273,6 +1608,7 @@ class FlasherWorkflows:
 
         if progress_cb:
             progress_cb(95, "执行 oem run 64...")
+        self._sync_loader_time(fb_exe)
         stream_subprocess(
             [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "run", "64"],
             self.logger,
@@ -1299,6 +1635,14 @@ class FlasherWorkflows:
         fb_exe = assets["fastboot"]
 
         self.logger.log("INFO", "=== 启动 [储存长期刷 · 离线双系统部署] ===")
+
+        # Bring the phone to Android first. Backup, the GPT snapshot and the
+        # carve all need a running system; skipping them here is what left a
+        # phone with no darwin to write into.
+        adb_path = self.paths.resolve("adb").path
+        if adb_path is None:
+            raise CommandError("缺少 adb.exe")
+        self._ensure_android(adb_path, Path(str(fb_exe)), cancel_event, progress_cb)
 
         if do_backup:
             if progress_cb:
@@ -1360,12 +1704,13 @@ class FlasherWorkflows:
 
         if progress_cb:
             progress_cb(68, "写入 UFS darwin 分区 (oem write-darwin + 回读校验，请耐心等待)...")
-        stream_subprocess(
+        # 2.6 GB from RAM into flash: minutes, not seconds, and silent without this.
+        self._run_with_heartbeat(
             [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "write-darwin"],
-            self.logger,
+            "OEM-WRITE-DARWIN",
+            "写入 darwin 分区中",
             cancel_event,
             timeout=360.0,
-            tag="OEM-WRITE-DARWIN",
         )
 
         if progress_cb:
@@ -1395,25 +1740,20 @@ class FlasherWorkflows:
             progress_cb=progress_cb,
             span=(88, 92),
         )
-        stream_subprocess(
+        self._run_with_heartbeat(
             [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "write-boot"],
-            self.logger,
+            "OEM-WRITE-BOOT",
+            "写入离线启动槽中",
             cancel_event,
             timeout=120.0,
-            tag="OEM-WRITE-BOOT",
         )
 
-        if auto_boot_ios:
-            if progress_cb:
-                progress_cb(96, "立即离线自启 iOS (oem run-offline)...")
-            stream_subprocess(
-                [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "run-offline"],
-                self.logger,
-                cancel_event,
-                timeout=30.0,
-                tag="OEM-RUN-OFFLINE",
-            )
-        elif install_ksu and adb_exe is not None and self.paths.resolve("ksu_zip").exists:
+        # The module and the first iOS boot are not alternatives: the module is
+        # what lets the user switch systems from Android later, and the iOS boot
+        # is what proves the install worked. Doing only one of them looks like a
+        # half-finished job either way. Android first (the module needs it), then
+        # back to the loader and straight into iOS.
+        if install_ksu and adb_exe is not None and self.paths.resolve("ksu_zip").exists:
             if progress_cb:
                 progress_cb(90, "重启至 Android 以安装 KernelSU 双系统切换模块...")
             stream_subprocess(
@@ -1435,6 +1775,29 @@ class FlasherWorkflows:
                     "iOS 已部署完成，只是开机时不能从模块里切换系统。",
                 )
 
+        if auto_boot_ios:
+            if progress_cb:
+                progress_cb(96, "启动 iOS（加载离线启动槽）...")
+            # Rebooting Android drops us out of the loader, so get back to it.
+            snap = probe_devices(self.paths, deep_android=True)
+            if snap.mode == "android":
+                self.logger.log("INFO", "从 Android 重启到加载器，准备进入 iOS...")
+                _run_quick([str(adb_exe), "-s", snap.serial, "reboot", "bootloader"], timeout=30.0)
+                if not self._wait_stock_fastboot(Path(str(fb_exe)), cancel_event):
+                    raise CommandError("重启后没有回到 Fastboot，无法启动 iOS。")
+                _run_quick([str(fb_exe), "-s", snap.serial, "boot",
+                            str(self.paths.resolve("boot_cam").path)], timeout=90.0)
+                if not self._wait_xnuloader(Path(str(fb_exe)), cancel_event):
+                    raise CommandError("加载器没有起来，无法启动 iOS。")
+            stream_subprocess(
+                [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "run-offline"],
+                self.logger,
+                cancel_event,
+                timeout=30.0,
+                tag="OEM-RUN-OFFLINE",
+            )
+            self.logger.log("OK", "iOS 已启动。iPhone 屏幕上应出现苹果标志。")
+
         if progress_cb:
             progress_cb(100, "储存长期刷全部完成！")
         self.logger.log("OK", "离线双系统长期刷部署完成！关机状态下按住 [音量上 + 电源键] 即可离线启动 iOS。")
@@ -1443,6 +1806,7 @@ class FlasherWorkflows:
         self,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[ProgressCallback] = None,
+        auto_boot_ios: bool = True,
     ) -> None:
         """Fast update: overwrite only the darwin offline boot slot (`oem write-boot`), preserving user data."""
         assets = self._require_assets("persist_boot_only")
@@ -1485,16 +1849,30 @@ class FlasherWorkflows:
         )
         if progress_cb:
             progress_cb(90, "执行 oem write-boot...")
-        stream_subprocess(
+        self._sync_loader_time(fb_exe)
+        self._run_with_heartbeat(
             [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "write-boot"],
-            self.logger,
+            "OEM-WRITE-BOOT",
+            "写入离线启动槽中",
             cancel_event,
             timeout=120.0,
-            tag="OEM-WRITE-BOOT",
         )
+        if auto_boot_ios:
+            if progress_cb:
+                progress_cb(96, "启动 iOS（加载离线启动槽）...")
+            self._sync_loader_time(fb_exe)
+            stream_subprocess(
+                [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "run-offline"],
+                self.logger,
+                cancel_event,
+                timeout=30.0,
+                tag="OEM-RUN-OFFLINE",
+            )
+            self.logger.log("OK", "离线启动载荷已更新并启动 iOS（系统数据与已安装 App 保持不变）。")
+        else:
+            self.logger.log("OK", "离线启动载荷已更新，系统数据与已安装 App 保持不变。")
         if progress_cb:
-            progress_cb(100, "离线启动载荷更新完成！")
-        self.logger.log("OK", "离线启动载荷已更新，系统数据与已安装 App 保持不变。")
+            progress_cb(100, "离线启动载荷更新完成，正在进入 iOS！" if auto_boot_ios else "离线启动载荷更新完成！")
 
     def run_restore_stock_recovery(
         self,
@@ -1640,6 +2018,9 @@ class FlasherWorkflows:
         a per-day timeline after dropping the longest suffix of the previous fetch that the
         new one repeats, which keeps the earlier boot lines that the ring has already lost.
         """
+        _snap0 = probe_devices(self.paths, deep_android=False)
+        if _snap0.mode in USB_IOS_MODES:
+            raise CommandError("手机在 iOS USB 串口/MTP 模式（不是 xnuloader）：请用「USB 串口取日志 (log)」按钮；或先在串口输入 return 回到加载器。")
         fb = self.paths.resolve("fastboot")
         if not fb.exists or not fb.path:
             raise CommandError("缺少 fastboot.exe")
@@ -1696,6 +2077,9 @@ class FlasherWorkflows:
 
     def xnu_capture_screenshot(self, cancel_event: Optional[threading.Event] = None) -> Path:
         """Capture framebuffer from XNU Loader (`oem screenshot`) and save PNG."""
+        _snap0 = probe_devices(self.paths, deep_android=False)
+        if _snap0.mode in USB_IOS_MODES:
+            raise CommandError("手机在 iOS USB 串口/MTP 模式（不是 xnuloader）：oem screenshot 只在加载器下有效；USB 串口的 shot 在当前移植只返回黑帧，暂不可用。请先在串口输入 return 回到 xnuloader。")
         fb = self.paths.resolve("fastboot")
         if not fb.exists or not fb.path:
             raise CommandError("缺少 fastboot.exe")
@@ -1746,6 +2130,9 @@ class FlasherWorkflows:
         it is not a failed flash, and turning it into an exception only pushed the operator
         into clicking again.
         """
+        _snap0 = probe_devices(self.paths, deep_android=False)
+        if _snap0.mode in USB_IOS_MODES:
+            raise CommandError("手机在 iOS USB 串口/MTP 模式：请用「USB 串口结束并回加载器 (return)」按钮，或「USB 串口结束并重启」。")
         fb = self.paths.resolve("fastboot")
         if not fb.exists or not fb.path:
             raise CommandError("缺少 fastboot.exe")
@@ -1778,6 +2165,224 @@ class FlasherWorkflows:
                 timeout=20.0,
                 tag="REBOOT",
             )
+
+
+    # --- iOS USB serial console modes (2026-12-17) -------------------------------------------------
+
+    def _usb_serial_port(self) -> str:
+        """COM port of the running iOS USB console (CDC-ACM 1209:0001 or composite 1209:0003)."""
+        snap = probe_devices(self.paths, deep_android=False)
+        if snap.mode == "usb_mtp" and snap.usb_mtp_port:
+            return snap.usb_mtp_port
+        if snap.mode == "usb_console" and snap.usb_console_port:
+            return snap.usb_console_port
+        if snap.mode not in USB_IOS_MODES:
+            raise CommandError("当前不在 iOS USB 串口模式：请先让手机以 iOS USB 串口（或 USB 串口 + MTP）模式启动。")
+        raise CommandError("检测到 iOS USB 模式，但没有可用的 COM 串口（USB 串口驱动未安装或 COM 口未枚举）。")
+
+    @staticmethod
+    def _open_usb_serial(port: str):
+        """Open a COM port for the USB console; retry briefly while Windows brings the driver up."""
+        import serial
+        last: Optional[Exception] = None
+        for _ in range(8):
+            try:
+                return serial.Serial(port, 115200, timeout=0.2, write_timeout=2.0)
+            except Exception as exc:
+                last = exc
+                time.sleep(0.5)
+        raise CommandError(f"打开串口 {port} 失败：{last}（是否被其他串口工具占用？）")
+
+    def usb_serial_fetch_log(self, cancel_event: Optional[threading.Event] = None) -> Path:
+        """Pull the running kernel's log through its USB serial console (the `log` command)."""
+        try:
+            import serial
+        except Exception as exc:
+            raise CommandError(f"缺少 pyserial：{exc}")
+        port = self._usb_serial_port()
+        stamp = datetime.now()
+        raw_path = LOGS_DIR / f"usb_serial_log_{stamp:%Y%m%d_%H%M%S}.log"
+        marker = b"usb: (end of what the kernel keeps; the rest was sent as it came)"
+        self.logger.log("INFO", f"打开 USB 串口 {port}（115200 8N1），发送 log 取内核日志...")
+        ser = self._open_usb_serial(port)
+        data = bytearray()
+        try:
+            try:
+                ser.reset_input_buffer()
+            except Exception:
+                pass
+            ser.write(b"log\r")
+            ser.flush()
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise FlashCancelled()
+                chunk = ser.read(65536)
+                if chunk:
+                    data += chunk
+                    if marker in data or len(data) > 16 * 1024 * 1024:
+                        break
+                else:
+                    time.sleep(0.02)
+        finally:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        raw_path.write_bytes(data)
+        text = data.decode("utf-8", "replace")
+        lines = text.splitlines()
+        if marker.decode("utf-8") not in text:
+            self.logger.log("WARN", f"USB 串口日志未看到结束标记（已收 {len(data)} 字节）；可能超时或被取消，文件仍已保存。")
+        timeline = LOGS_DIR / f"usb_serial_timeline_{stamp:%Y%m%d}.log"
+        previous: List[str] = []
+        if timeline.exists():
+            try:
+                previous = timeline.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                previous = []
+        fresh = self._unseen_tail(previous, lines)
+        if fresh:
+            with timeline.open("a", encoding="utf-8") as fh:
+                fh.write(f"===== {stamp:%H:%M:%S} (USB serial {port}) =====\n")
+                fh.write("\n".join(fresh) + "\n")
+        self.logger.log("OK", f"USB 串口日志：{len(lines)} 行 / {len(data)} 字节；新增 {len(fresh)} 行；文件 {raw_path.name}" + (f"；时间线 {timeline.name}" if fresh else ""))
+        preview = "\n".join(lines[-20:])
+        if preview:
+            self.logger.log("INFO", f"USB 串口日志末尾预览（{port}）：\n{preview}")
+        return timeline if fresh else raw_path
+
+    def usb_serial_capture_screenshot(self, cancel_event: Optional[threading.Event] = None) -> Path:
+        """Ask the USB console for `shot 1` (full resolution) and save the RGB pixels as a PNG.
+
+        The console streams the log since the command, then a text header
+        `SHOT <w> <h> <rowbytes> rgb888 <bytes>\n`, the RGB data, and `END`.  This is
+        the current panel frame from MiniIOMobileFramebuffer's composition buffer.
+        `shot 1` takes every pixel of the 1080x2400 panel (7,776,000 bytes of RGB);
+        `shot 4` used to be requested here and gave only 270x600.
+        When the phone's screen is asleep the frame is all black -- the caller gets
+        a warning for that, not an error.
+        """
+        port = self._usb_serial_port()
+        self.logger.log("INFO", f"通过 USB 串口 {port} 请求 shot 1（全尺寸截屏）...")
+        ser = self._open_usb_serial(port)
+        data = bytearray()
+        header = None
+        try:
+            try:
+                ser.reset_input_buffer()
+            except Exception:
+                pass
+            ser.write(b"shot 1\r")
+            ser.flush()
+            deadline = time.time() + 90.0
+            rx = re.compile(rb"SHOT (\d+) (\d+) (\d+) rgb888 (\d+)\n")
+            while time.time() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise FlashCancelled()
+                chunk = ser.read(65536)
+                if chunk:
+                    data += chunk
+                else:
+                    time.sleep(0.02)
+                m = rx.search(data)
+                if m:
+                    w, h, rowbytes, total = map(int, m.groups())
+                    if len(data) >= m.end() + total + 4:
+                        header = (m, w, h, rowbytes, total)
+                        break
+        finally:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        if header is None:
+            raise CommandError("USB 串口没有在 90 秒内发来完整的 SHOT 截图（串口可能被占用或内核不支持 shot）。")
+        m, w, h, rowbytes, total = header
+        pixels = bytes(data[m.end():m.end() + total])
+        if w <= 0 or h <= 0 or total != w * h * 3 or len(pixels) != total:
+            raise CommandError(f"SHOT 头与像素大小不一致：{w}x{h} rgb888 {total} 字节")
+        png_path = SCREENSHOTS_DIR / f"ios_usb_{datetime.now():%Y%m%d_%H%M%S}.png"
+        try:
+            from PIL import Image
+            Image.frombytes("RGB", (w, h), pixels).save(png_path)
+        except Exception as exc:
+            raise CommandError(f"保存 USB 串口截图为 PNG 失败：{exc}")
+        nonblack = sum(1 for x in pixels if x)
+        if nonblack == 0:
+            self.logger.log("WARN", "USB 串口截图为全黑——手机可能已锁屏/息屏；点亮屏幕后再点一次。")
+        self.logger.log("OK", f"USB 串口截图 {w}x{h} 已保存：{png_path}")
+        return png_path
+
+    def usb_serial_return(self, reboot_device: bool = False, cancel_event: Optional[threading.Event] = None) -> None:
+        """Send `return` on the iOS USB console, wait for xnuloader, optionally reboot."""
+        try:
+            import serial
+        except Exception as exc:
+            raise CommandError(f"缺少 pyserial：{exc}")
+        port = self._usb_serial_port()
+        self.logger.log("INFO", f"向 USB 串口 {port} 发送 return，让内核交回 USB...")
+        ser = self._open_usb_serial(port)
+        try:
+            ser.write(b"return\r")
+            ser.flush()
+            time.sleep(0.3)
+        finally:
+            ser.close()
+        deadline = time.time() + 150.0
+        ok = False
+        while time.time() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FlashCancelled()
+            snap = probe_devices(self.paths, deep_android=False)
+            if snap.mode == "xnuloader":
+                ok = True
+                break
+            time.sleep(1.0)
+        if not ok:
+            raise CommandError("已发送 return，但 150 秒内没有看到 xnuloader。内核可能还在收尾；可稍等后点「检测详情」。")
+        self.logger.log("OK", "内核已交回加载器（xnuloader 在线）")
+        if reboot_device:
+            fb = self.paths.resolve("fastboot")
+            if fb.exists and fb.path:
+                stream_subprocess(
+                    [str(fb.path), "-s", XNU_LOADER_SERIAL, "reboot"],
+                    self.logger,
+                    cancel_event,
+                    timeout=20.0,
+                    tag="REBOOT",
+                )
+
+    # --- Unified iOS live-debug dispatchers: pick the transport from the current device mode -----------
+
+    def ios_fetch_log(self, cancel_event: Optional[threading.Event] = None) -> Path:
+        """Fetch the iOS kernel log from whichever transport is connected (xnuloader oem log or USB console log)."""
+        snap = probe_devices(self.paths, deep_android=False)
+        if snap.mode == "xnuloader":
+            return self.xnu_fetch_log(cancel_event)
+        if snap.mode in USB_IOS_MODES:
+            return self.usb_serial_fetch_log(cancel_event)
+        raise CommandError("当前没有连接可用的 iOS 调试通道：需要在 XNU Loader (xnuloader) 或 iOS USB 串口模式（USB 串口 Console / USB 串口 + MTP）。")
+
+    def ios_capture_screenshot(self, cancel_event: Optional[threading.Event] = None) -> Path:
+        """Capture the iOS screen: oem screenshot on xnuloader, or the USB console's shot in USB modes."""
+        snap = probe_devices(self.paths, deep_android=False)
+        if snap.mode == "xnuloader":
+            return self.xnu_capture_screenshot(cancel_event)
+        if snap.mode in USB_IOS_MODES:
+            return self.usb_serial_capture_screenshot(cancel_event)
+        raise CommandError("当前没有连接可用的 iOS 调试通道：需要在 XNU Loader (xnuloader) 或 iOS USB 串口模式（USB 串口 Console / USB 串口 + MTP）。")
+
+    def ios_stop_or_reboot(self, reboot_device: bool = False, cancel_event: Optional[threading.Event] = None) -> None:
+        """Stop the running iOS (oem stop on xnuloader, USB serial return on USB modes), optionally reboot."""
+        snap = probe_devices(self.paths, deep_android=False)
+        if snap.mode == "xnuloader":
+            self.xnu_stop_and_reboot(reboot_device, cancel_event)
+            return
+        if snap.mode in USB_IOS_MODES:
+            self.usb_serial_return(reboot_device, cancel_event)
+            return
+        raise CommandError("当前没有连接可用的 iOS 调试通道：需要在 XNU Loader (xnuloader) 或 iOS USB 串口模式（USB 串口 Console / USB 串口 + MTP）。")
 
     # --- 分区表快照与还原 -------------------------------------------------------
 
@@ -1974,11 +2579,31 @@ class FlasherWorkflows:
         if adb is None or fb is None:
             raise CommandError("缺少 adb.exe 或 fastboot.exe")
 
+        # Same courtesy as the install: a phone sitting in fastboot is one
+        # reboot away from being usable, so take it there instead of refusing.
+        self._ensure_android(Path(str(adb)), Path(str(fb)), cancel_event, progress_cb)
+        adb, serial = self._require_android_root()
         snap = probe_devices(self.paths, deep_android=True)
         if snap.mode != "android":
             raise CommandError("一键还原需要先回到 Android（正常开机）并连接 USB 调试。")
         if not snap.has_root:
             raise CommandError("未获得 root 权限，无法还原分区表。请先授予 root 后再执行。")
+
+        from core import carve as _carve
+
+        try:
+            android_ver = int(str(snap.android_version or "").strip().split(".")[0])
+        except ValueError:
+            android_ver = 0
+        if android_ver <= 0:
+            android_ver = _carve.android_release(str(adb), snap.serial)
+        if android_ver > 0:
+            rec_hint = _carve.find_temp_recovery(APP_DIR, android_ver)
+            hint_name = rec_hint.name if rec_hint is not None else "无"
+            branch = "低于 11（使用旧版 TWRP）" if android_ver < 11 else "Android 11 及以上（使用 A17 FBEv2 版 TWRP）"
+            self.logger.log("INFO", f"还原前系统版本判断：Android {android_ver} -> {branch}（匹配 {hint_name}）")
+        else:
+            self.logger.log("WARN", "未能读取到 Android 版本号，扩容时将默认优先使用新版 TWRP。")
 
         if progress_cb:
             progress_cb(10, "卸载 Android 侧的双系统切换模块...")
@@ -2063,24 +2688,37 @@ class FlasherWorkflows:
         if restored_table:
             from core import carve
 
-            rec = carve.find_temp_recovery(APP_DIR)
-            if rec is None:
-                skipped.append(
-                    "没有随包附带第三方 recovery，/data 未扩容（分区已归还，文件系统仍是旧大小）"
-                )
+            # Check first whether the phone already did it. /data is mounted with
+            # the `check` flag, so the boot-time fsck.f2fs runs against a
+            # partition now larger than its filesystem -- and fsck.f2fs grows in
+            # that situation. Observed once: a restore whose grow step aborted
+            # still came back with /data at the full partition size. So look
+            # before committing to a recovery boot, which costs a minute.
+            already = carve.data_matches_partition(str(adb), serial)
+            if already:
+                self.logger.log("OK", "重启后 /data 已经是分区大小，不需要扩")
+                done.append("/data 已是分区大小（开机时自动扩好）")
+                grew = True
             else:
-                if progress_cb:
-                    progress_cb(90, "临时启动 recovery 扩容 /data...")
-                try:
-                    grew = carve.grow_data(
-                        str(fb), str(adb), snap.serial, rec, self.logger.log
+                rec = carve.find_temp_recovery(APP_DIR, android_ver)
+                if rec is None:
+                    skipped.append(
+                        "没有随包附带第三方 recovery，/data 未扩容（分区已归还，文件系统仍是旧大小）"
                     )
-                    if grew:
-                        done.append("已把 /data 扩容回分区大小")
-                    else:
-                        skipped.append("/data 扩容后复核未通过，请手动检查可用空间")
-                except Exception as exc:
-                    skipped.append("自动扩容失败：" + str(exc)[:160])
+                else:
+                    self.logger.log("INFO", f"已选择临时扩容 recovery：{rec.name}（Android {android_ver or '未知'}）")
+                    if progress_cb:
+                        progress_cb(90, f"临时启动 {rec.name} 扩容 /data...")
+                    try:
+                        grew = carve.grow_data(
+                            str(fb), str(adb), snap.serial, rec, self.logger.log
+                        )
+                        if grew:
+                            done.append("已把 /data 扩容回分区大小")
+                        else:
+                            skipped.append("/data 扩容后复核未通过，请手动检查可用空间")
+                    except Exception as exc:
+                        skipped.append("自动扩容失败：" + str(exc)[:160])
 
         self.logger.log("OK", "一键还原完成：" + "；".join(done))
         for s in skipped:
@@ -2114,7 +2752,7 @@ class FlasherWorkflows:
 
         if progress_cb:
             progress_cb(20, "自检：探测设备...")
-        snap = probe_devices(self.paths, deep_android=True)
+        snap = probe_devices(self.paths, deep_android=True, probe_root=mode not in RAM_TEMP_MODES)
         items.append(CheckItem("设备连接", "ok" if snap.mode != "disconnected" else "fail", snap.summary_text))
 
         if snap.mode == "android_auth":
@@ -2142,7 +2780,17 @@ class FlasherWorkflows:
                               "未解锁，无法刷写" if locked else "已解锁（锁状态只能在 fastboot 读到）")
                 )
         elif snap.mode == "android":
-            items.extend(self._preflight_android(snap))
+            # Temporary RAM boots only need an unlocked bootloader (checked in stock
+            # fastboot), never root -- do not let the Android root probe block them.
+            items.extend(self._preflight_android(snap, require_root=mode not in RAM_TEMP_MODES))
+        elif snap.mode in USB_IOS_MODES:
+            port = snap.usb_mtp_port if snap.mode == "usb_mtp" else snap.usb_console_port
+            kind = "USB 串口 + MTP" if snap.mode == "usb_mtp" else "USB 串口 Console"
+            items.append(CheckItem(
+                "模式前置条件", "fail",
+                f"手机正在运行 iOS（{kind}，{port}），不是刷机模式；请先重启到 Android（打开 USB 调试）或 Xiaomi Fastboot。"
+                " 若串口 console 在运行，可在串口里输入 return 回到 xnuloader。"
+            ))
 
         if progress_cb:
             progress_cb(80, "自检：汇总...")
@@ -2173,7 +2821,9 @@ class FlasherWorkflows:
             self.logger.log("ERR", f"{len(bad)} 个镜像与清单不符，见下方明细")
         return out
 
-    def _preflight_android(self, snap: DeviceSnapshot) -> List["CheckItem"]:
+    def _preflight_android(
+        self, snap: DeviceSnapshot, require_root: bool = True
+    ) -> List["CheckItem"]:
         out: List[CheckItem] = []
         adb = self.paths.resolve("adb").path
         if adb is None:
@@ -2201,31 +2851,38 @@ class FlasherWorkflows:
             else:
                 out.append(CheckItem("电量", "ok", f"{pct}%" + ("（正在充电）" if charging else "")))
 
-        rc_su, out_su = _run_quick([str(adb), "-s", serial, "shell", "su", "-c", "id"])
-        rooted = rc_su == 0 and "uid=0" in out_su
-        out.append(
-            CheckItem("root 权限", "ok" if rooted else "fail",
-                      "已授权" if rooted else "未获得 root：请先安装 KernelSU/Magisk 并授予授权")
-        )
+        if require_root:
+            rc_su, out_su = _run_quick([str(adb), "-s", serial, "shell", "su", "-c", "id"])
+            rooted = rc_su == 0 and "uid=0" in out_su
+            out.append(
+                CheckItem("root 权限", "ok" if rooted else "fail",
+                          "已授权" if rooted else "未获得 root：请先安装 KernelSU/Magisk 并授予授权")
+            )
 
-        if rooted:
-            rc_dw, dw = _run_quick([str(adb), "-s", serial, "shell", "su", "-c", "ls /dev/block/by-name/darwin"])
-            has_dw = rc_dw == 0 and "darwin" in dw and "No such file" not in dw
-            out.append(
-                CheckItem("darwin 分区", "ok" if has_dw else "warn",
-                          "已存在" if has_dw else "不存在：需先划分，或改走「纯内存零写入」模式")
-            )
-            rc_misc, misc = _run_quick(
-                [str(adb), "-s", serial, "shell", "su", "-c",
-                 "'grep -q boot-recovery /dev/block/by-name/misc "
-                 "&& echo FOUND || echo CLEAN'"]
-            )
-            dirty = rc_misc == 0 and "FOUND" in misc
-            out.append(
-                CheckItem("misc 启动标志", "warn" if dirty else "ok",
-                          "残留 boot-recovery：重启可能被带回 recovery/iOS，建议先「清除 misc 标志」"
-                          if dirty else "干净")
-            )
+            if rooted:
+                rc_dw, dw = _run_quick([str(adb), "-s", serial, "shell", "su", "-c", "ls /dev/block/by-name/darwin"])
+                has_dw = rc_dw == 0 and "darwin" in dw and "No such file" not in dw
+                out.append(
+                    CheckItem("darwin 分区", "ok" if has_dw else "warn",
+                              "已存在" if has_dw else "不存在：需先划分，或改走「纯内存零写入」模式")
+                )
+                rc_misc, misc = _run_quick(
+                    [str(adb), "-s", serial, "shell", "su", "-c",
+                     "'grep -q boot-recovery /dev/block/by-name/misc "
+                     "&& echo FOUND || echo CLEAN'"]
+                )
+                dirty = rc_misc == 0 and "FOUND" in misc
+                out.append(
+                    CheckItem("misc 启动标志", "warn" if dirty else "ok",
+                              "残留 boot-recovery：重启可能被带回 recovery/iOS，建议先「清除 misc 标志」"
+                              if dirty else "干净")
+                )
+        else:
+            # Temporary RAM boots stage everything over fastboot and never write a
+            # partition, so root is irrelevant; the only gate is BL unlock, which can
+            # only be read once the phone is in stock fastboot.
+            out.append(CheckItem("root 权限", "skip", "临时试用不需要 root（跳过检测）"))
+            out.append(CheckItem("Bootloader 锁", "skip", "进入 Fastboot 后检测 unlocked（临时试用只需 BL 已解锁）"))
         out.append(CheckItem("离线启动槽", "skip", "只能在加载器里检查，Android 下无法读取"))
         return out
 
