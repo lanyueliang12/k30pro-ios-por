@@ -11,8 +11,11 @@ if %errorlevel% neq 0 (
 echo [1/2] 正在使用 PyInstaller 打包独立 EXE...
 "%PY_EXE%" -m PyInstaller --noconfirm --clean --onefile --windowed ^
     --name "K30Pro-iOS-Flasher" ^
+    --hidden-import uuid ^
+    --hidden-import serial.tools.list_ports ^
     --add-data "core;core" ^
     --add-data "ui;ui" ^
+    --add-data "tools\userdata-carve.py;tools" ^
     app.py
 
 if %errorlevel% neq 0 (
