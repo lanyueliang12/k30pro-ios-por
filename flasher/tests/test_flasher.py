@@ -368,12 +368,12 @@ class TestLanServer(unittest.TestCase):
 
 class TestDeviceOpsAndWorkflows(unittest.TestCase):
     def test_parsers_and_bgrx_png(self) -> None:
-        adb_out = "List of devices attached\nTESTDEV1\tdevice\n* daemon started\n"
-        self.assertEqual(parse_adb_devices(adb_out), [("TESTDEV1", "device")])
-        fb_out = "TESTDEV1\tfastboot\nxnuloader\tfastboot\n"
+        adb_out = "List of devices attached\nTESTSERIAL\tdevice\n* daemon started\n"
+        self.assertEqual(parse_adb_devices(adb_out), [("TESTSERIAL", "device")])
+        fb_out = "TESTSERIAL\tfastboot\nxnuloader\tfastboot\n"
         self.assertEqual(
             parse_fastboot_devices(fb_out),
-            [("TESTDEV1", "fastboot"), ("xnuloader", "fastboot")],
+            [("TESTSERIAL", "fastboot"), ("xnuloader", "fastboot")],
         )
 
         # 2x2 BGRX framebuffer (pitch=12 with padding) -> PNG
@@ -386,6 +386,134 @@ class TestDeviceOpsAndWorkflows(unittest.TestCase):
             w, h = bgrx_to_png(raw, 2, 2, 12, png_path)
             self.assertEqual((w, h), (2, 2))
             self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_usb_ios_modes_are_recognized(self) -> None:
+        """CDC-ACM console (1209:0001) and composite MTP+serial (1209:0003) show up as modes."""
+        from core import device_ops
+
+        class _Port:
+            def __init__(self, device, vid, pid, hwid):
+                self.device = device
+                self.vid = vid
+                self.pid = pid
+                self.hwid = hwid
+
+        fake_ports = [
+            _Port("COM7", 0x1209, 0x0001, "USB VID:PID=1209:0001 SER=0"),
+            _Port("COM10", 0x1209, 0x0003, "USB VID:PID=1209:0003 SER=0"),
+        ]
+        with mock.patch.object(device_ops, "_present_serial_ports", return_value=fake_ports):
+            self.assertEqual(
+                device_ops._probe_usb_ios_ports(), {"console": "COM7", "mtp": "COM10"}
+            )
+
+        class _DummyPaths:
+            def resolve(self, key):
+                return mock.Mock(exists=True, path=Path(sys.executable))
+
+        with mock.patch.object(device_ops, "_run_quick", return_value=(0, "")), \
+             mock.patch.object(device_ops, "_probe_usb_ios_ports", return_value={"console": "COM7"}):
+            snap = device_ops.probe_devices(_DummyPaths())
+            self.assertEqual(snap.mode, "usb_console")
+            self.assertEqual(snap.usb_console_port, "COM7")
+            self.assertIn("COM7", snap.summary_text)
+        with mock.patch.object(device_ops, "_run_quick", return_value=(0, "")), \
+             mock.patch.object(device_ops, "_probe_usb_ios_ports", return_value={"mtp": "COM10"}):
+            snap = device_ops.probe_devices(_DummyPaths())
+            self.assertEqual(snap.mode, "usb_mtp")
+            self.assertEqual(snap.usb_mtp_port, "COM10")
+            self.assertIn("COM10", snap.summary_text)
+
+    def test_usb_serial_log_fetch(self) -> None:
+        from core import device_ops
+
+        class _FakeSerial:
+            def __init__(self, *a, **k):
+                self.chunks = [
+                    b"usb> log\r\nusb: the kernel's log from its start:\r\nold line\r\n",
+                    b"usb: (end of what the kernel keeps; the rest was sent as it came)\r\n",
+                ]
+                self.writes = []
+
+            def reset_input_buffer(self):
+                pass
+
+            def write(self, b):
+                self.writes.append(b)
+
+            def flush(self):
+                pass
+
+            def read(self, n):
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            logger = SessionLogger(log_dir=log_dir / "logs")
+            wf = FlasherWorkflows(device_ops.PathManager(), logger)
+            holder = {}
+
+            def _factory(*a, **k):
+                holder["s"] = _FakeSerial(*a, **k)
+                return holder["s"]
+
+            with mock.patch.object(device_ops, "LOGS_DIR", log_dir), \
+                 mock.patch.object(device_ops.FlasherWorkflows, "_usb_serial_port", return_value="COM10"), \
+                 mock.patch("serial.Serial", side_effect=_factory):
+                out = wf.usb_serial_fetch_log()
+            self.assertEqual(holder["s"].writes[0], b"log\r")
+            self.assertTrue(out.exists())
+            self.assertTrue(out.name.startswith("usb_serial_timeline_"))
+            blob = out.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("old line", blob)
+            self.assertTrue(any(log_dir.glob("usb_serial_log_*.log")))
+
+            with mock.patch.object(device_ops, "probe_devices", return_value=mock.Mock(mode="usb_mtp", usb_mtp_port="COM10", usb_console_port="")):
+                self.assertEqual(wf._usb_serial_port(), "COM10")
+            with mock.patch.object(device_ops, "probe_devices", return_value=mock.Mock(mode="usb_console", usb_mtp_port="", usb_console_port="COM7")):
+                self.assertEqual(wf._usb_serial_port(), "COM7")
+
+    def test_usb_serial_screenshot(self) -> None:
+        from core import device_ops
+
+        class _FakeSerial:
+            def __init__(self):
+                self.data = b"usb> shot 1\r\nSHOT 2 2 6 rgb888 12\n" + bytes([255, 0, 0] * 4) + b"END\n"
+                self.reads = 0
+                self.writes = []
+
+            def reset_input_buffer(self):
+                pass
+
+            def write(self, b):
+                self.writes.append(b)
+
+            def flush(self):
+                pass
+
+            def read(self, n):
+                self.reads += 1
+                return self.data if self.reads == 1 else b""
+
+            def close(self):
+                pass
+
+        fake = _FakeSerial()
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = SessionLogger(log_dir=Path(tmp) / "logs")
+            wf = FlasherWorkflows(device_ops.PathManager(), logger)
+            with mock.patch.object(device_ops, "SCREENSHOTS_DIR", Path(tmp)), \
+                 mock.patch.object(device_ops.FlasherWorkflows, "_usb_serial_port", return_value="COM10"), \
+                 mock.patch.object(device_ops.FlasherWorkflows, "_open_usb_serial", return_value=fake):
+                out = wf.usb_serial_capture_screenshot()
+            self.assertEqual(fake.writes[0], b"shot 1\r")
+            self.assertTrue(out.exists())
+            self.assertTrue(out.name.startswith("ios_usb_"))
+            from PIL import Image
+            self.assertEqual(Image.open(out).size, (2, 2))
 
     def test_stream_subprocess_and_mocked_workflows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -441,7 +569,9 @@ class TestDeviceOpsAndWorkflows(unittest.TestCase):
 
             recorded_cmds.clear()
             with mock.patch("core.device_ops.stream_subprocess", side_effect=fake_stream), mock.patch.object(
-                wf, "_enter_stock_fastboot", return_value="TESTDEV1"
+                wf, "_ensure_android", side_effect=lambda *a, **k: "TESTSERIAL"
+            ), mock.patch.object(
+                wf, "_enter_stock_fastboot", return_value="TESTSERIAL"
             ), mock.patch.object(wf, "_wait_xnuloader", return_value="xnuloader"):
                 wf.run_persist_install(do_backup=False, install_ksu=False, flash_recovery=True, auto_boot_ios=False)
 
@@ -450,6 +580,87 @@ class TestDeviceOpsAndWorkflows(unittest.TestCase):
             self.assertFalse(any("flash boot " in s or "flash dtbo " in s for s in flat_p))
             self.assertTrue(any("oem write-darwin" in s for s in flat_p))
             self.assertTrue(any("oem write-boot" in s for s in flat_p))
+
+            recorded_cmds.clear()
+            with mock.patch("core.device_ops.stream_subprocess", side_effect=fake_stream), mock.patch.object(
+                wf, "_enter_xnuloader", return_value="xnuloader"
+            ):
+                wf.run_persist_update_boot_only()
+
+            flat_u = [" ".join(c) for c in recorded_cmds]
+            self.assertTrue(any("oem ramdisk" in s for s in flat_u))
+            self.assertTrue(any("oem write-boot" in s for s in flat_u))
+            self.assertTrue(any("oem run-offline" in s for s in flat_u))
+
+    def test_temp_ram_boot_does_not_require_root(self) -> None:
+        """Temporary RAM boots must pass preflight on a non-rooted Android; persist still fails."""
+        from core import device_ops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            logger = SessionLogger(log_dir=tmp_path / "logs")
+            pm = PathManager(config_path=tmp_path / "cfg.json")
+            adb = tmp_path / "adb.bin"
+            adb.write_bytes(b"x")
+            pm.set_override("adb", str(adb))
+            wf = FlasherWorkflows(pm, logger)
+
+            snap = device_ops.DeviceSnapshot(
+                mode="android", serial="SER1", product="lmi", summary_text="Android 运行中"
+            )
+            calls = []
+
+            def fake_quick(cmd, timeout=8.0):
+                calls.append(list(cmd))
+                if "dumpsys" in cmd:
+                    return 0, "level: 80\nUSB powered: true"
+                if "su" in cmd:
+                    return 1, "su: not found"          # no root
+                return 1, ""
+
+            with mock.patch.object(device_ops, "probe_devices", return_value=snap), \
+                 mock.patch.object(device_ops, "_run_quick", side_effect=fake_quick), \
+                 mock.patch.object(device_ops.FlasherWorkflows, "_preflight_images", return_value=[]):
+                ram_items = wf.preflight("ram_pure")
+                fast_items = wf.preflight("ram_fast")
+                self.assertFalse(any("su" in c for c in calls), calls)   # no su probe for RAM modes
+                calls.clear()
+                persist_items = wf.preflight("persist_full")
+                self.assertTrue(any("su" in c for c in calls))          # persist still probes root
+
+            self.assertFalse([i for i in ram_items if i.state == "fail"], ram_items)
+            self.assertFalse([i for i in fast_items if i.state == "fail"], fast_items)
+            self.assertTrue(any(i.name == "root 权限" and i.state == "skip" for i in ram_items))
+            self.assertTrue(any(i.name == "Bootloader 锁" and i.state == "skip" for i in ram_items))
+            self.assertEqual(
+                next(i for i in persist_items if i.name == "root 权限").state, "fail"
+            )
+
+    def test_ram_fast_verify_android_without_root(self) -> None:
+        """ram_fast (oem run 64) must not demand root: plain-shell ls may confirm darwin."""
+        from core import device_ops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = SessionLogger(log_dir=Path(tmp) / "logs")
+            wf = FlasherWorkflows(device_ops.PathManager(), logger)
+
+            def fake_quick(cmd, timeout=8.0):
+                joined = " ".join(cmd)
+                if "getprop" in joined:
+                    return 0, "lmi"
+                if "su" in cmd:
+                    return 1, ""
+                if "ls" in cmd and "darwin" in joined:
+                    return 0, "/dev/block/by-name/darwin"
+                return 1, ""
+
+            with mock.patch.object(device_ops, "_run_quick", side_effect=fake_quick):
+                self.assertTrue(
+                    wf._verify_android_lmi(Path("adb"), "SER1", require_darwin=True, require_root=False)
+                )
+            with mock.patch.object(device_ops, "_run_quick", side_effect=fake_quick):
+                with self.assertRaises(device_ops.CommandError):
+                    wf._verify_android_lmi(Path("adb"), "SER1", require_darwin=True, require_root=True)
 
 
 class TestGuiSmoke(unittest.TestCase):
@@ -476,6 +687,168 @@ class TestGuiSmoke(unittest.TestCase):
                 if win is not None and win.lan_server.is_running:
                     win.lan_server.stop()
                 root.destroy()
+
+
+class TestRecoveryVersionSelection(unittest.TestCase):
+    def test_find_temp_recovery_by_android_version(self) -> None:
+        from core import carve
+
+        self.assertEqual(carve.find_temp_recovery(ROOT, 10).name, "twrp-lmi.img")
+        self.assertEqual(carve.find_temp_recovery(ROOT, 11).name, "twrp-lmi-a17-fbev2.img")
+        self.assertEqual(carve.find_temp_recovery(ROOT, 16).name, "twrp-lmi-a17-fbev2.img")
+        self.assertEqual(carve.find_temp_recovery(ROOT, 0).name, "twrp-lmi-a17-fbev2.img")
+
+    def test_frozen_carve_preserves_sys_exit_message(self) -> None:
+        from core import carve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake_carve.py"
+            fake.write_text("import sys\nprint('before-exit')\nsys.exit('exact-failure-reason')\n", encoding="utf-8")
+            with mock.patch.object(carve, "CARVE_SCRIPT", fake), mock.patch.object(sys, "frozen", True, create=True):
+                rc, out = carve._run_carve_script(Path(tmp), 64)
+            self.assertEqual(rc, 1)
+            self.assertIn("before-exit", out)
+            self.assertIn("exact-failure-reason", out)
+
+    def test_metadata_encryption_logs_and_aborts(self) -> None:
+        from core import carve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = Path(tmp) / "userdata-meta-before.bin"
+            sb.write_bytes(b"\xaa" * 4096)
+            logged = []
+            with mock.patch.object(carve, "_run", return_value=(0, "true\n")):
+                with self.assertRaises(carve.CarveError) as ctx:
+                    carve._raise_if_non_plain_f2fs(
+                        "adb", "SER", sb, "dm-41", "f2fs", lambda lvl, msg: logged.append((lvl, msg))
+                    )
+            self.assertIn("Metadata 进行了加密", str(ctx.exception))
+            self.assertTrue(any(lvl == "ERR" and "Metadata 进行了加密" in msg for lvl, msg in logged))
+
+    def test_gpt_dump_uses_data_local_tmp_not_sdcard(self) -> None:
+        from core import gpt
+
+        cmds = []
+        pulls = []
+
+        def fake_hidden(cmd, capture_output=False, text=False, timeout=60, **kw):
+            s = " ".join(str(x) for x in cmd)
+            if "pull" in cmd:
+                pulls.append(cmd[cmd.index("pull") + 1])
+                Path(cmd[-1]).write_bytes(b"\x00" * (4096 * 8))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            cmds.append(s)
+            if "/sys/class/block/sda/size" in s:
+                return mock.Mock(returncode=0, stdout="122142720\n", stderr="")
+            if "dd if=/dev/block/sda" in s:
+                return mock.Mock(returncode=0, stdout="records out\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            gpt, "_hidden", side_effect=fake_hidden
+        ), mock.patch.object(gpt, "total_sectors", return_value=488570880):
+            try:
+                gpt.dump(Path("adb"), "SER", Path(tmp), "pre")
+            except gpt.GptError:
+                pass
+        self.assertTrue(pulls)
+        self.assertTrue(all(p.startswith("/data/local/tmp/") for p in pulls))
+        self.assertTrue(any("chmod 644 /data/local/tmp/.gpt_probe.bin" in c for c in cmds))
+        self.assertFalse(any("/sdcard/" in c for c in cmds))
+
+    def _make_carve_fixture(self, work: Path, valid_per_seg_fn) -> None:
+        import struct, uuid, zlib
+
+        total_4k = 62_175_232
+        part_first = 2_883_584
+        part_blocks = 59_291_643
+        entries = bytearray(128 * 128)
+        u = 0
+        entries[u * 128 : u * 128 + 16] = uuid.UUID("11111111-1111-1111-1111-111111111111").bytes_le
+        entries[u * 128 + 16 : u * 128 + 32] = uuid.UUID("22222222-2222-2222-2222-222222222222").bytes_le
+        struct.pack_into("<QQQ", entries, u * 128 + 32, part_first, part_first + part_blocks - 1, 0)
+        entries[u * 128 + 56 : u * 128 + 72] = "userdata".encode("utf-16le")
+
+        ent_crc = zlib.crc32(entries) & 0xFFFFFFFF
+
+        def make_hdr(my_lba: int, alt_lba: int, ent_lba: int) -> bytes:
+            h = bytearray(4096)
+            struct.pack_into("<8sIIIIQQQQ", h, 0, b"EFI PART", 0x00010000, 92, 0, 0, my_lba, alt_lba, 6, part_first + part_blocks - 1)
+            struct.pack_into("<QIII", h, 72, ent_lba, 128, 128, ent_crc)
+            struct.pack_into("<I", h, 16, zlib.crc32(h[:92]) & 0xFFFFFFFF)
+            return bytes(h)
+
+        head = bytearray(8 * 4096)
+        head[4096:8192] = make_hdr(1, total_4k - 1, 2)
+        head[8192 : 8192 + len(entries)] = entries
+        (work / "gpt-head.bin").write_bytes(bytes(head))
+
+        tail = bytearray(8 * 4096)
+        tail[3 * 4096 : 3 * 4096 + len(entries)] = entries
+        tail[7 * 4096 : 8 * 4096] = make_hdr(total_4k - 1, 1, total_4k - 5)
+        (work / "gpt-tail.bin").write_bytes(bytes(tail))
+
+        sb = bytearray(4096)
+        sb_off = 1024
+        struct.pack_into("<I", sb, sb_off + 0, 0xF2F52010)
+        struct.pack_into("<II", sb, sb_off + 16, 12, 9)
+        struct.pack_into("<Q", sb, sb_off + 36, part_blocks)
+        segs_main = 115454
+        struct.pack_into("<I", sb, sb_off + 68, segs_main)
+        struct.pack_into("<I", sb, sb_off + 92, 178688)
+        (work / "userdata-meta-before.bin").write_bytes(bytes(sb))
+
+        seg_lines = []
+        for s in range(0, segs_main, 6):
+            vals = [f"0|{valid_per_seg_fn(seg, segs_main)}" for seg in range(s, min(s + 6, segs_main))]
+            seg_lines.append(f"{s} " + " ".join(vals))
+        (work / "segment_info-before.txt").write_text("\n".join(seg_lines) + "\n", encoding="utf-8")
+
+    def test_carve_script_allows_tail_relocation_when_data_fits(self) -> None:
+        from core import carve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            self._make_carve_fixture(work, lambda seg, segs_main: 10 if seg >= segs_main - 6 else 0)
+            rc, out = carve._run_carve_script(work, 64)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("F2FS_IOC_RESIZE_FS will relocate", out)
+            self.assertTrue((work / "gpt-head.new").is_file())
+
+    def test_carve_script_rejects_when_valid_data_exceeds_target(self) -> None:
+        from core import carve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Fill every segment almost full (~220 GiB valid data), shrinking by 64 GiB (~162 GiB target) must fail.
+            self._make_carve_fixture(work, lambda seg, segs_main: 500)
+            rc, out = carve._run_carve_script(work, 64)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("does not fit into", out)
+
+    def test_grow_data_verifies_partition_size_instead_of_df_bang(self) -> None:
+        from core import carve
+
+        logged = []
+        with mock.patch.object(carve, "_hidden", return_value=mock.Mock(returncode=1, stdout="resize err\n", stderr="")), \
+             mock.patch.object(carve, "_wait_fastboot", return_value=True), \
+             mock.patch.object(carve, "_wait_adb_any", return_value=True), \
+             mock.patch.object(carve, "_wait_android_boot", return_value=True), \
+             mock.patch.object(carve, "_run", return_value=(0, "/dev/block/dm-5 162G 10G 152G 6% /data\n")), \
+             mock.patch.object(carve, "data_matches_partition", return_value=False):
+            # Must override _hidden specifically for fastboot boot rc=0 vs shell rc=1
+            calls = {"n": 0}
+            def fake_hidden(cmd, **kw):
+                calls["n"] += 1
+                if "boot" in cmd and "reboot" not in cmd:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "sh /tmp/grow-data.sh" in cmd:
+                    return mock.Mock(returncode=1, stdout="resize failed\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(carve, "_hidden", side_effect=fake_hidden):
+                res = carve.grow_data("fb", "adb", "SER", Path("rec.img"), lambda l, m: logged.append((l, m)))
+        self.assertFalse(res)
+        self.assertTrue(any(l == "WARN" and "异常退出码" in m for l, m in logged))
 
 
 if __name__ == "__main__":
