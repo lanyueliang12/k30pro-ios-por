@@ -118,6 +118,7 @@
 | [`docs/touch-qupv3-gpi1.md`](docs/touch-qupv3-gpi1.md) | FT3518 QUPv3 SE13 + GPI1 硬件触控迁移 |
 | [`docs/baseband-call-volume-hud.md`](docs/baseband-call-volume-hud.md) | VoLTE 通话音量分析、TFA9874 方案与 HUD |
 | [`docs/audio-mic-haptic-20261224.md`](docs/audio-mic-haptic-20261224.md) | 扬声器 TFA9874、麦克风 `hakios.mic.c`、ADSP 与 AW8697 马达 |
+| [`docs/fastcharge-lmi-33w.md`](docs/fastcharge-lmi-33w.md) | USB-PD 3.0 PPS + TI `BQ25970` 2:1 快充（实测 19.4W / 9V 16.5W）、默认开关与安全边界 |
 | [`docs/cellular-data-switch.md`](docs/cellular-data-switch.md) | 蜂窝数据开关（QMI WDS Stop） |
 | [`docs/vpu-hwdecode-h264.md`](docs/vpu-hwdecode-h264.md) | IRIS2 VPU H.264 硬件解码 |
 | [`docs/gps-mtp-thermal.md`](docs/gps-mtp-thermal.md) | GPS/GNSS、USB MTP 与 25×TSENS 温控 |

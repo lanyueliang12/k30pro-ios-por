@@ -2042,6 +2042,7 @@ console_usb(const char *arg)
 	}
 }
 
+static void chglog_emit(const char *s) { con("%s", s); }
 static void
 console(char *line)
 {
@@ -2142,6 +2143,11 @@ console(char *line)
 	} else if (strcmp(line, "tfa") == 0) {
 		extern void hakios_tfa_console(const char *arg);
 		hakios_tfa_console(arg);
+	} else if (strcmp(line, "chglog") == 0) {
+		extern void hakios_lmi_chg_dump_log(void (*emit)(const char *));
+		con("usb: === lmi_chg RAM blackbox ===\n");
+		hakios_lmi_chg_dump_log(chglog_emit);
+		con("usb: === end lmi_chg RAM blackbox ===\n");
 	} else if (strcmp(line, "return") == 0) {
 		con("usb: ending the run: the loader will restart the phone\n");
 		want_return = true;     /* done by tick() once this event is handled and the controller let go */
