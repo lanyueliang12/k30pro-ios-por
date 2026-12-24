@@ -1,0 +1,113 @@
+wifi/lx: 110 ms default active scan dwell, 25 s BSS cache retention, and truncated IE fallback
+
+Prevents intermittent missing networks in iOS Wi-Fi Settings scans when a single
+short active dwell misses a beacon interval on busy 2.4/5 GHz channels.
+
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -38,6 +38,7 @@
+ int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
+ 
+ #define HEARD_MOST	128
++#define HEARD_KEEP_NS	25000000000ull
+ #define ELEMENTS_MOST	HAKIOS_STA_ELEMENTS_MOST
+ 
+ /* A network, as its beacons describe it. */
+@@ -575,6 +576,8 @@
+ 		radio->target.elements_length = length - 36;
+ 		memcpy(radio->target.elements, elements, length - 36);
+ 	}
++	unsigned long long now = lx_os_nanoseconds();
++
+ 	for (unsigned i = 0; i < radio->heard_count && network == NULL; i++) {
+ 		if (memcmp(radio->heard[i].sender, frame + 16, ETH_ALEN) == 0) {
+ 			network = &radio->heard[i];
+@@ -582,27 +585,48 @@
+ 	}
+ 	if (network == NULL) {
+ 		if (radio->heard_count == HEARD_MOST) {
++			unsigned oldest = 0;
++
++			for (unsigned i = 1; i < radio->heard_count; i++) {
++				if (radio->heard[i].last < radio->heard[oldest].last) {
++					oldest = i;
++				}
++			}
++			network = &radio->heard[oldest];
+ 			radio->heard_lost++;
+-			lx_os_unlock();
+-			return;
++		} else {
++			network = &radio->heard[radio->heard_count++];
+ 		}
+-		network = &radio->heard[radio->heard_count++];
+ 		bzero(network, sizeof(*network));
+ 		memcpy(network->sender, frame + 16, ETH_ALEN);
+ 		network->signal = -128;
+ 	}
++	bool stale = network->times == 0 || now - network->last > 2000000000ull;
+ 	network->times++;
+-	network->last = lx_os_nanoseconds();
++	network->last = now;
+ 	network->interval = (uint16_t)(frame[32] | frame[33] << 8);
+ 	network->capability = (uint16_t)(frame[34] | frame[35] << 8);
+ 	if (length - 36 <= ELEMENTS_MOST) {
+ 		network->elements_length = (uint16_t)(length - 36);
+ 		memcpy(network->elements, elements, length - 36);
++	} else {
++		unsigned fit = 0;
++
++		for (unsigned at = 0; at + 2 <= length - 36 && at + 2 + elements[at + 1] <= length - 36; at += 2 + elements[at + 1]) {
++			if (at + 2 + elements[at + 1] > ELEMENTS_MOST) {
++				break;
++			}
++			fit = at + 2 + elements[at + 1];
++		}
++		if (fit != 0) {
++			network->elements_length = (uint16_t)fit;
++			memcpy(network->elements, elements, fit);
++		}
+ 	}
+ 	if (radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
+ 		radio->signal = (int8_t)signal;
+ 	}
+-	if (signal > network->signal) {
++	if (stale || signal > network->signal) {
+ 		network->signal = (int8_t)signal;
+ 		network->frequency = (uint16_t)frequency;
+ 	}
+@@ -1040,11 +1064,32 @@
+ 		request->req.ssids = &asked;
+ 		request->req.n_ssids = 1;
+ 	}
+-	if (what != NULL && what->dwell_ms != 0) {
++	if (what != NULL && what->dwell_ms >= 110) {
++		request->req.duration = what->dwell_ms;
++	} else if (what != NULL && what->dwell_ms != 0 && what->frequency_count > 0 && what->frequency_count <= 4) {
+ 		request->req.duration = what->dwell_ms;
++	} else {
++		request->req.duration = 110;
+ 	}
+ 	radio->scan = 1;
+-	radio->frames = radio->others = radio->heard_count = radio->heard_lost = 0;
++	{
++		unsigned long long now = lx_os_nanoseconds();
++		unsigned keep = 0;
++
++		lx_os_lock();
++		for (unsigned i = 0; i < radio->heard_count; i++) {
++			if (now - radio->heard[i].last <= HEARD_KEEP_NS) {
++				if (keep != i) {
++					radio->heard[keep] = radio->heard[i];
++				}
++				radio->heard[keep].times = 0;
++				keep++;
++			}
++		}
++		radio->heard_count = keep;
++		radio->frames = radio->others = radio->heard_lost = 0;
++		lx_os_unlock();
++	}
+ 	began = lx_os_nanoseconds();
+ 	mutex_lock(&hw->wiphy->mtx);
+ 	ret = radio->ops->hw_scan(hw, radio->vif, request);

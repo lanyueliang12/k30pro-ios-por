@@ -23,8 +23,13 @@ dd: /dev/block/sda: write error: Operation not permitted
 对应源码见 [patches/loader/build_gpt_write_uefi.sh](../patches/loader/build_gpt_write_uefi.sh) 与 `flasher/core/carve.py` / `gpt.py`：
 
 1. 将 `GPTW`（131,084 字节）通过 `fastboot stage` 上传到临时启动的 UEFI 写盘镜像（`oem run 61` 触发）。
-2. `lmi_write_gpt()` 在 UEFI 下枚举物理 `unit0`（4096 字节块、`last_block + 1 == 62175232`），校验魔数与 CRC32 后，先读取磁盘实测头部与尾部并与 `old_head` / `old_tail` 逐字节比对；**任意 1 字节不一致立即 `GPT_ABORT` 拒绝写盘**。
-3. 校验通过后按安全顺序写入并 `flush_blocks`：主分区表（LBA 2..3）→ 主 GPT 头（LBA 1）→ 备份表+头（LBA 62175228..62175231），全部写完后回读逐字节比对。
+2. `lmi_write_gpt()` 在 UEFI 下枚举物理 `unit0`：取所有非 logical、块大小 4096 的句柄里 `last_block + 1` **最大**的那个。校验魔数与 CRC32 后，先读取磁盘实测头部与尾部并与 `old_head` / `old_tail` 逐字节比对；**任意 1 字节不一致立即 `GPT_ABORT` 拒绝写盘**。
+3. 校验通过后按安全顺序写入并 `flush_blocks`：主分区表（LBA 2..3）→ 主 GPT 头（LBA 1）→ 备份表+头（最后 4 块），全部写完后回读逐字节比对。
+
+> **容量适配**：早期版本的这三处位置写死成开发机（256 GB，62175232 块）的值，导致 128 GB 机报
+> `GPT_ABORT: unit0 (62175232x4096) not found`。现在全部由 `media->last_block` 推算：
+> 尾部读 = `总块数 - 8`，尾部写 = `总块数 - 4`。256 GB 上算出的值与旧常量完全一致（等价），
+> 128 GB / 512 GB 则自动跟随。
 
 ## 3. 重要教训：`old_*` 必须用实机实时值
 

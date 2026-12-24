@@ -1,0 +1,26 @@
+ir3: use tex->sampler_index for pre-dispatch tex prefetch info.samp_idx
+
+In get_tex_samp_tex_src(), when sampler_offset is absent, the regular
+sam instruction uses tex->sampler_index while info.samp_idx (used by
+OPC_META_TEX_PREFETCH) mistakenly copied tex->texture_index.
+
+Any shader sampling multiple textures with a shared sampler (such as
+Metal's yuv_rgb 3-plane YCbCr shader using sampler 0 for textures 0, 1, 2)
+prefetched texture 1 with sampler 1 instead of sampler 0. Because
+air_metal.c binds default_sampler (with unnormalized_coords = true) on
+unused sampler slots, texture 1 (Cb/U) sampled normalized UVs in pixel
+coordinates near (0,0) across the entire frame, desaturating/tinting video.
+
+Fix info.samp_idx = tex->sampler_index.
+
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3612,7 +3612,7 @@
+          sampler = ir3_COV(b, sampler, TYPE_U32, TYPE_U16);
+       } else {
+          sampler = create_immed_typed(b, tex->sampler_index, TYPE_U16);
+-         info.samp_idx = tex->texture_index;
++         info.samp_idx = tex->sampler_index;
+       }
+ 
+       info.samp_tex = ir3_collect(b, texture, sampler);

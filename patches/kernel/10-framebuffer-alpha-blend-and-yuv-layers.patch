@@ -1,0 +1,266 @@
+MiniIOMobileFramebuffer: alpha blending (SrcOver) for upper layers and 2-plane 420v/420f YUV layer rendering
+
+Fixes fullscreen Douyin black screen (layers=0x7) where layer 0 is '420v'/'420f' YCbCr
+and upper UI overlay layers have transparent pixels composited with SrcOver.
+
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -351,7 +351,8 @@
+ 	static void copierMain(void * self, wait_result_t result);
+ 	void copier(void);
+ 	void reportFrameTimes(void);
+-	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
++	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool alpha);
++	void drawLayerYUV(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+ 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+ 	static void helperMain(void * self, wait_result_t result);
+ 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
+@@ -737,6 +738,41 @@
+ }
+ 
+ /*
++ * Premultiplied BGRA SrcOver: composite `src` onto `dst`.
++ */
++static inline uint32_t
++blendOver(uint32_t dst, uint32_t src)
++{
++	uint32_t a = src >> 24;
++
++	if (a == 0) {
++		return dst;
++	}
++	if (a == 255) {
++		return src;
++	}
++	uint32_t inv = 255 - a;
++	uint32_t rb = (dst & 0x00ff00ffu) * inv + 0x00800080u;
++	rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++	uint32_t ga = ((dst >> 8) & 0x00ff00ffu) * inv + 0x00800080u;
++	ga = ((ga + ((ga >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++	uint32_t rbSum = (src & 0x00ff00ffu) + rb;
++	uint32_t gaSum = ((src >> 8) & 0x00ff00ffu) + ga;
++	uint32_t rbOv = (rbSum >> 8) & 0x00010001u;
++	uint32_t gaOv = (gaSum >> 8) & 0x00010001u;
++
++	rbSum = (rbSum & 0x00ff00ffu) | (rbOv * 0xffu);
++	gaSum = (gaSum & 0x00ff00ffu) | (gaOv * 0xffu);
++	return rbSum | (gaSum << 8);
++}
++
++static inline uint32_t
++clampU8(int32_t v)
++{
++	return (uint32_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++/*
+  * Where the middle of the `i`th of `out` pixels falls among `in` of them, in 256ths of a pixel,
+  * kept within the first and the last.
+  */
+@@ -761,7 +797,7 @@
+ 	uint32_t        stride;
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
+-	bool            filter, unscaled;
++	bool            filter, unscaled, alpha;
+ };
+ 
+ void
+@@ -782,8 +818,22 @@
+ 		}
+ 		to = (uint32_t *) ((fComposeBase != NULL ? fComposeBase : fBase) + (size_t) y * fRowBytes);
+ 		if (job->unscaled) {
+-			/* not scaled at all */
+-			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
++			const uint32_t * __restrict srcRow = (const uint32_t *) (pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4);
++
++			if (job->alpha) {
++				uint32_t * __restrict out = to + px0;
++
++				for (int32_t x = 0; x < sw; x++) {
++					uint32_t px = srcRow[x];
++
++					if (px != 0) {
++						out[x] = blendOver(out[x], px);
++					}
++				}
++			} else {
++				/* not scaled at all */
++				memcpy(to + px0, srcRow, (size_t) sw * 4);
++			}
+ 			continue;
+ 		}
+ 		if (filter) {
+@@ -828,10 +878,29 @@
+ 			const uint16_t * __restrict weights = fColumnWeight + cx0;
+ 			uint32_t * __restrict out = to + cx0;
+ 
+-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
+-				uint32_t c = column[i], w = weights[i], a = from[c];
++			if (job->alpha) {
++				for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
++					uint32_t c = column[i], w = weights[i], a = from[c];
++					uint32_t px = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
++
++					if (px != 0) {
++						out[i] = blendOver(out[i], px);
++					}
++				}
++			} else {
++				for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
++					uint32_t c = column[i], w = weights[i], a = from[c];
+ 
+-				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
++					out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
++				}
++			}
++		} else if (job->alpha) {
++			for (int32_t x = cx0; x < cx1; x++) {
++				uint32_t px = from[fColumn[x]];
++
++				if (px != 0) {
++					to[x] = blendOver(to[x], px);
++				}
+ 			}
+ 		} else {
+ 			for (int32_t x = cx0; x < cx1; x++) {
+@@ -885,7 +954,7 @@
+  * step, bilinear (or nearest neighbour: fb_filter=0).
+  */
+ void
+-IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
++IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool alpha)
+ {
+ 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+ 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+@@ -996,6 +1065,7 @@
+ 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
+ 	job.filter = filter;
+ 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
++	job.alpha = alpha;
+ 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+ 		drawRows(&job, job.ry0, job.ry1, fBlendRow);
+ 		return;
+@@ -1016,6 +1086,91 @@
+ }
+ 
+ /*
++ * Draw a 2-plane 8-bit 4:2:0 YCbCr surface ('420v' / '420f') onto the panel.
++ */
++void
++IOMobileFramebuffer::drawLayerYUV(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
++{
++	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
++	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
++	int32_t px0, py0, px1, py1, cx0, cx1, ry0, ry1;
++
++	if (sw <= 0 || sh <= 0) {
++		sx = sy = 0;
++		sw = (int32_t) s->info.width;
++		sh = (int32_t) s->info.height;
++	}
++	if (dw <= 0 || dh <= 0) {
++		dx = dy = 0;
++		dw = (int32_t) fWidth;
++		dh = (int32_t) fHeight;
++	}
++	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
++		return;
++	}
++	uint64_t yNeed = (uint64_t) s->info.offset + s->planes[0].offset + (uint64_t) (sy + sh - 1) * s->planes[0].bytesPerRow + (uint64_t) (sx + sw);
++	uint32_t uvRowMax = (uint32_t) ((sy + sh + 1) / 2);
++	uint32_t uvColMax = (uint32_t) ((sx + sw + 1) / 2);
++	uint64_t uvNeed = (uint64_t) s->info.offset + s->planes[1].offset + (uint64_t) (uvRowMax ? uvRowMax - 1 : 0) * s->planes[1].bytesPerRow + (uint64_t) uvColMax * 2;
++	if (yNeed > s->info.allocSize || uvNeed > s->info.allocSize) {
++		return;
++	}
++	int64_t qx0 = (int64_t) dx * fPanelWidth / fWidth;
++	int64_t qy0 = (int64_t) dy * fPanelHeight / fHeight;
++	int64_t qx1 = ((int64_t) dx + dw) * fPanelWidth / fWidth;
++	int64_t qy1 = ((int64_t) dy + dh) * fPanelHeight / fHeight;
++	if (qx0 < -DST_LIMIT || qy0 < -DST_LIMIT || qx1 > DST_LIMIT || qy1 > DST_LIMIT) {
++		return;
++	}
++	px0 = (int32_t) qx0; py0 = (int32_t) qy0;
++	px1 = (int32_t) qx1; py1 = (int32_t) qy1;
++	if (px1 <= px0 || py1 <= py0 || px1 <= 0 || px0 >= (int32_t) fPanelWidth || py1 <= 0 || py0 >= (int32_t) fPanelHeight) {
++		return;
++	}
++	cx0 = px0 < 0 ? 0 : px0;
++	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
++	ry0 = py0 < 0 ? 0 : py0;
++	ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
++	for (int32_t x = cx0; x < cx1; x++) {
++		fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
++	}
++	const uint8_t * yBase = s->pixels() + s->planes[0].offset;
++	const uint8_t * uvBase = s->pixels() + s->planes[1].offset;
++	uint32_t yStride = s->planes[0].bytesPerRow;
++	uint32_t uvStride = s->planes[1].bytesPerRow;
++	bool fullRange = (s->info.pixelFormat == 0x34323066u /* '420f' */);
++	uint8_t * fbBase = (fComposeBase != NULL ? fComposeBase : fBase);
++
++	for (int32_t y = ry0; y < ry1; y++) {
++		uint32_t srcY = (uint32_t) (sy + (int64_t) (y - py0) * sh / (py1 - py0));
++		const uint8_t * yRow = yBase + (size_t) srcY * yStride;
++		const uint8_t * uvRow = uvBase + (size_t) (srcY >> 1) * uvStride;
++		uint32_t * __restrict to = (uint32_t *) (fbBase + (size_t) y * fRowBytes);
++
++		for (int32_t x = cx0; x < cx1; x++) {
++			uint32_t srcX = fColumn[x];
++			int32_t yy = yRow[srcX];
++			size_t uvOff = (size_t) (srcX & ~1u);
++			int32_t u = (int32_t) uvRow[uvOff] - 128;
++			int32_t v = (int32_t) uvRow[uvOff + 1] - 128;
++			int32_t r, g, b;
++
++			if (fullRange) {
++				r = yy + ((403 * v + 128) >> 8);
++				g = yy - ((48 * u + 120 * v + 128) >> 8);
++				b = yy + ((475 * u + 128) >> 8);
++			} else {
++				int32_t c = (yy - 16) * 298;
++				r = (c + 459 * v + 128) >> 8;
++				g = (c - 55 * u - 136 * v + 128) >> 8;
++				b = (c + 541 * u + 128) >> 8;
++			}
++			to[x] = 0xff000000u | (clampU8(r) << 16) | (clampU8(g) << 8) | clampU8(b);
++		}
++	}
++}
++
++/*
+  * How evenly the frames of the last seconds came: how many followed the one before within the
+  * time of one refresh at 120, 60, 40 and 30 a second, and the times half and 95 in 100 of them
+  * stayed under. With the lock held.
+@@ -1404,16 +1559,29 @@
+ 		if (s == NULL) {
+ 			continue;
+ 		}
++		bool alpha = layer > 0 &&
++		    s->info.pixelFormat != 0x42475258u /* 'BGRX' */ &&
++		    s->info.pixelFormat != 0x52474258u /* 'RGBX' */ &&
++		    s->info.pixelFormat != 0x58524742u /* 'XRGB' */ &&
++		    s->info.pixelFormat != 0x58424752u /* 'XBGR' */;
+ 		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
+ 			if (!fGraphics) {
+ 				/* the first picture: the kernel's text console must stop drawing over it */
+ 				fGraphics = true;
+ 				PE_initialize_console(NULL, kPEGraphicsMode);
+ 			}
+-			drawLayer(s, src, dst);
++			drawLayer(s, src, dst, alpha);
+ 			if (layer == 0) {
+ 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+ 			}
++		} else if (s->info.planeCount == 2 &&
++		    (s->info.pixelFormat == 0x34323076u /* '420v' */ || s->info.pixelFormat == 0x34323066u /* '420f' */) &&
++		    s->planes[0].bytesPerElement == 1 && s->planes[1].bytesPerElement == 2) {
++			if (!fGraphics) {
++				fGraphics = true;
++				PE_initialize_console(NULL, kPEGraphicsMode);
++			}
++			drawLayerYUV(s, src, dst);
+ 		}
+ 	}
+ 	if (fComposeBase != NULL) {
