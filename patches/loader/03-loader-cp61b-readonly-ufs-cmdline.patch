@@ -1,0 +1,39 @@
+--- /root/work/usb-serial-work/hackios/devices/xiaomi-mi-10/loader/loader.c.pre-cp61	2026-12-16 03:21:14.555450058 +0800
++++ /root/work/usb-serial-work/hackios/devices/xiaomi-mi-10/loader/loader.c	2026-12-24 15:00:50.469178996 +0800
+@@ -50,7 +50,7 @@
+ #define LMI_CP64_CMDLINE "systrace=0 applog=1 cpus=8 small_cores_after=0 touchscreen=1 lmi_touch=6 lmi_gpu=46 lmi_gpu_tile=1 lmi_gpu_desktop=1 lmi_cpu=2 fb_threads=3 fb_queue=1 fb_beat=0 umi_bt=1 tfa_probe=5 sound=4 cam=5 umi_haptic=5 torch=3 gpugov=1 gpugov_idle=1 gpu_sleep=1 gpu_recover=1 vblur=0 bootcpu=4 ufs=2 ufs_write=1 root_apfs=ufs_darwin var_store=1 ufs_native=1 var_hfs=1"
+ #else
+ #define LMI_CP64_CMDLINE "-v systrace=0 applog=1 cpus=8 small_cores_after=0 touchscreen=1 lmi_touch=6 lmi_gpu=46 lmi_gpu_tile=1 lmi_gpu_desktop=1 lmi_cpu=2 fb_threads=3 fb_queue=1 fb_beat=0 umi_bt=1 tfa_probe=5 sound=4 cam=5 umi_haptic=5 torch=3 gpugov=1 gpugov_idle=1 gpu_sleep=1 gpu_recover=1 vblur=0 bootcpu=4 wifi=1 net_names=1 net_trace=600 ufs=2 ufs_write=1 root_apfs=ufs_darwin var_store=1 ufs_native=1 var_hfs=1"
+-#define LMI_CP61_RAM_CMDLINE "-v systrace=0 applog=1 cpus=8 small_cores_after=0 touchscreen=1 lmi_touch=6 lmi_gpu=46 lmi_gpu_tile=1 lmi_gpu_desktop=1 lmi_cpu=2 fb_threads=3 fb_queue=1 fb_beat=0 umi_bt=1 tfa_probe=5 sound=4 cam=5 umi_haptic=5 torch=3 gpugov=1 gpugov_idle=1 gpu_sleep=1 gpu_recover=1 vblur=0 bootcpu=4 wifi=1"
++#define LMI_CP61_RAM_CMDLINE "-v systrace=0 applog=1 cpus=8 small_cores_after=0 touchscreen=1 lmi_touch=6 lmi_gpu=46 lmi_gpu_tile=1 lmi_gpu_desktop=1 lmi_cpu=2 fb_threads=3 fb_queue=1 fb_beat=0 umi_bt=1 tfa_probe=5 sound=4 cam=5 umi_haptic=5 torch=3 gpugov=1 gpugov_idle=1 gpu_sleep=1 gpu_recover=1 vblur=0 bootcpu=4 wifi=1 ufs=2 ufs_native=1"
+ #endif
+ #define PAYLOAD_BASE        (lmi_payload_base)
+ #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
+@@ -3358,7 +3358,7 @@
+      * payload's extra arguments (cam_sensor=, cam_probe_all=, sb_metal=, ...).
+      * Append them after the base line; the production payload says "cam=5",
+      * which the base line already carries. */
+-    if (checkpoint == 64 && extra_cmdline[0] != 0 && !str_eq(extra_cmdline, "cam=5")) {
++    if ((checkpoint == 64 || checkpoint == 61) && extra_cmdline[0] != 0 && !str_eq(extra_cmdline, "cam=5")) {
+         static char cp64_extra_cmdline[BOOT_LINE_LENGTH];
+         unsigned n = 0;
+         const char *s;
+@@ -3383,7 +3383,8 @@
+             }
+             cp64_extra_cmdline[n++] = ' ';
+         }
+-        for (s = LMI_CP64_CMDLINE; *s && n < BOOT_LINE_LENGTH - 2; s++) {
++        const char *base_cp = (checkpoint == 61) ? LMI_CP61_RAM_CMDLINE : LMI_CP64_CMDLINE;
++        for (s = base_cp; *s && n < BOOT_LINE_LENGTH - 2; s++) {
+             cp64_extra_cmdline[n++] = *s;
+         }
+         cp64_extra_cmdline[n++] = ' ';
+@@ -3392,7 +3393,7 @@
+         }
+         cp64_extra_cmdline[n] = 0;
+         pi.cmdline = cp64_extra_cmdline;
+-        print("cp64 cmdline: %s\n", pi.cmdline);
++        print("cp%d cmdline: %s\n", checkpoint, pi.cmdline);
+     }
+     pi.forced_base=0;
+     pi.resident_rd=0;
