@@ -21,6 +21,7 @@ extern int umi_rpmh_vote_table(const struct umi_rpmh_rail *, unsigned);
 
 #define LMI_CPAS_TOP		0x0ac40000UL
 #define LMI_CSIPHY0		0x0ac6a000UL
+#define LMI_CSIPHY_PHYS(n)	(0x0ac6a000UL + 0x2000UL * (unsigned long)(n))
 #define LMI_REFGEN		0x088e7000UL
 /* lite0 = 0xacd9000 / csid 0xacd9200; lite1 = 0xacdb200 / csid 0xacdb400.
  * LMI_LITE_INSTANCE picks which of the two lite pairs the sensor path drives. */
@@ -55,7 +56,7 @@ static const struct lmi_rcg lmi_rcgs[] = {
 	{ 0x7058, 2, 14 },	/* slow_ahb_clk_src   80 MHz */
 	{ 0xc0f8, 2, 3 },	/* camnoc_axi        300 MHz */
 	{ 0xa068, 3, 1 },	/* cphy_rx           400 MHz */
-	{ 0x6000, 2, 3 },	/* csi0phytimer      300 MHz */
+	{ 0x6000, 2, 3 },	/* csiNphytimer      300 MHz (+0x20*phy) */
 	{ 0xc01c, 3, 1 },	/* ife_lite_csid     400 MHz */
 	{ 0xc000, 3, 1 },	/* ife_lite          400 MHz */
 };
@@ -64,8 +65,8 @@ static const struct { uint32_t cbc; bool poll; } lmi_camcc_branches[] = {
 	{ 0xc0f4, true },	/* cpas_ahb */
 	{ 0xc150, false },	/* cpas_core_ahb (BRANCH_HALT_DELAY) */
 	{ 0xc114, true },	/* camnoc_axi */
-	{ 0x601c, true },	/* csiphy0 */
-	{ 0x6018, true },	/* csi0phytimer */
+	{ 0x601c, true },	/* csiphyN (+0x20*phy) */
+	{ 0x6018, true },	/* csiNphytimer (+0x20*phy) */
 	{ 0xc034, true },	/* ife_lite_csid */
 	{ 0xc03c, true },	/* ife_lite_cphy_rx */
 	{ 0xc040, true },	/* ife_lite_ahb */
@@ -74,6 +75,7 @@ static const struct { uint32_t cbc; bool poll; } lmi_camcc_branches[] = {
 };
 
 static struct {
+	uint32_t rcg_cmd[sizeof(lmi_rcgs) / sizeof(lmi_rcgs[0])];
 	uint32_t rcg_saved[sizeof(lmi_rcgs) / sizeof(lmi_rcgs[0])];
 	bool	 rcg_done[sizeof(lmi_rcgs) / sizeof(lmi_rcgs[0])];
 	unsigned rcg_count;
@@ -83,6 +85,7 @@ static struct {
 	bool	 refgen_changed;
 	bool	 pll_running;
 	bool	 phy_up;
+	unsigned phy_idx;
 	unsigned settle;
 	uint32_t full_gd_saved;
 	bool	 full_gd_changed;
@@ -179,17 +182,20 @@ lmi_pll0_down(vm_offset_t cc)
 }
 
 static int
-lmi_clocks_up(vm_offset_t cc)
+lmi_clocks_up(vm_offset_t cc, unsigned phy_idx)
 {
 	int rc = lmi_pll0_up(cc);
 
 	if (rc) {
 		return rc;
 	}
+	lmi_cc.phy_idx = phy_idx;
 	lmi_cc.rcg_count = 0;
 	for (unsigned i = 0; i < sizeof(lmi_rcgs) / sizeof(lmi_rcgs[0]); ++i) {
-		uint32_t cfg_off = lmi_rcgs[i].cmd + 4;
+		uint32_t cmd = lmi_rcgs[i].cmd == 0x6000u ? (0x6000u + 0x20u * phy_idx) : lmi_rcgs[i].cmd;
+		uint32_t cfg_off = cmd + 4;
 
+		lmi_cc.rcg_cmd[i] = cmd;
 		lmi_cc.rcg_saved[i] = rd(cc + cfg_off);
 		lmi_cc.rcg_done[i] = false;
 		if (lmi_cc.rcg_saved[i] == ~0u) {
@@ -197,9 +203,9 @@ lmi_clocks_up(vm_offset_t cc)
 		}
 		wr(cc + cfg_off, (lmi_cc.rcg_saved[i] & ~0x371fu) |
 		    ((lmi_rcgs[i].parent & 7u) << 8) | (lmi_rcgs[i].div & 0x1fu));
-		wr(cc + lmi_rcgs[i].cmd, rd(cc + lmi_rcgs[i].cmd) | 1u);
-		if (!lmi_wait_bits(cc, lmi_rcgs[i].cmd, 1u, 0, 1000)) {
-			hakios_tl("lmi-str: RCG %#x did not update\n", lmi_rcgs[i].cmd);
+		wr(cc + cmd, rd(cc + cmd) | 1u);
+		if (!lmi_wait_bits(cc, cmd, 1u, 0, 1000)) {
+			hakios_tl("lmi-str: RCG %#x did not update\n", cmd);
 			return ETIMEDOUT;
 		}
 		lmi_cc.rcg_done[i] = true;
@@ -208,6 +214,9 @@ lmi_clocks_up(vm_offset_t cc)
 	lmi_cc.branch_count = 0;
 	for (unsigned i = 0; i < sizeof(lmi_camcc_branches) / sizeof(lmi_camcc_branches[0]); ++i) {
 		uint32_t cbc = lmi_camcc_branches[i].cbc;
+		if (cbc == 0x601cu || cbc == 0x6018u) {
+			cbc += 0x20u * phy_idx;
+		}
 
 		wr(cc + cbc, rd(cc + cbc) | 1u);
 		if (lmi_camcc_branches[i].poll &&
@@ -218,7 +227,7 @@ lmi_clocks_up(vm_offset_t cc)
 		lmi_cc.branch_done[i] = cbc;
 		lmi_cc.branch_count = i + 1;
 	}
-	hakios_tl("lmi-str: %u RCGs and %u branches running\n", lmi_cc.rcg_count, lmi_cc.branch_count);
+	hakios_tl("lmi-str: phy%u %u RCGs and %u branches running\n", phy_idx, lmi_cc.rcg_count, lmi_cc.branch_count);
 	return 0;
 }
 
@@ -237,9 +246,10 @@ lmi_clocks_down(vm_offset_t cc)
 		if (!lmi_cc.rcg_done[i]) {
 			continue;
 		}
-		wr(cc + lmi_rcgs[i].cmd + 4, lmi_cc.rcg_saved[i]);
-		wr(cc + lmi_rcgs[i].cmd, rd(cc + lmi_rcgs[i].cmd) | 1u);
-		(void)lmi_wait_bits(cc, lmi_rcgs[i].cmd, 1u, 0, 1000);
+		uint32_t cmd = lmi_cc.rcg_cmd[i];
+		wr(cc + cmd + 4, lmi_cc.rcg_saved[i]);
+		wr(cc + cmd, rd(cc + cmd) | 1u);
+		(void)lmi_wait_bits(cc, cmd, 1u, 0, 1000);
 		lmi_cc.rcg_done[i] = false;
 	}
 	lmi_cc.rcg_count = 0;
@@ -285,9 +295,54 @@ lmi_refgen(bool on)
 /* CSIPHY 1.2.1, C-PHY, three trios: reset, common config, per-trio table,
  * one data-rate row, IRQ masks. All writes are read back. */
 static int
-lmi_csiphy_up(void)
+lmi_csiphy_up_dphy(vm_offset_t p, unsigned phy_idx, unsigned settle)
 {
-	vm_offset_t p = ml_io_map(LMI_CSIPHY0, 0x2000);
+	static const uint8_t irq_masks[11] = { 0xff, 0xff, 0xfb, 0xff, 0x7f, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff };
+	static const struct { uint16_t b, m; bool clock; } lanes[5] = {
+		{ 0x000, 0x900, false }, { 0x700, 0xc80, true }, { 0x200, 0xa00, false },
+		{ 0x400, 0xb00, false }, { 0x600, 0xc00, false },
+	};
+
+	if (rd(p + 0x800) == ~0u) return EIO;
+	wr(p + 0x814, 0); delay(5000); wr(p + 0x818, 0); wr(p + 0x81c, 0);
+	wr(p + 0x800, 1); delay(1); wr(p + 0x800, 0);
+	wr(p + 0x814, 0xd5);	/* four data lanes + clock lane */
+	wr(p + 0x818, 0x01);
+	wr(p + 0x81c, 0x02);
+	wr(p + 0x800, 0x02);
+	for (unsigned l = 0; l < 5; ++l) {
+		uint32_t b = lanes[l].b, m = lanes[l].m;
+		wr(p + b + 0x30, 0x00);
+		wr(p + m + 0x00, 0x05); wr(p + m + 0x08, 0x10);
+		wr(p + m + 0x04, 0x00); wr(p + m + 0x04, 0x03);
+		wr(p + b + 0x04, 0x0c); wr(p + b + 0x2c, 0x01);
+		wr(p + b + 0x34, 0x07); wr(p + b + 0x10, 0x02);
+		wr(p + b + 0x1c, 0x08); wr(p + b + 0x3c, 0xb8);
+		wr(p + b + 0x08, settle & 0xffu);
+		wr(p + b + 0x00, lanes[l].clock ? 0x80 : 0x8d);
+		if (lanes[l].clock) wr(p + b + 0x0c, 0xa5);
+		wr(p + b + 0x38, lanes[l].clock ? 0x1f : 0xfe);
+		wr(p + b + 0x14, 0x60);
+		if (lanes[l].clock) wr(p + b + 0x28, 0x04);
+		wr(p + 0x800, 0x02); wr(p + 0x884, 0x01);
+	}
+	for (unsigned i = 0; i < 11; ++i) {
+		wr(p + 0x82c + 4 * i, irq_masks[i]);
+		wr(p + 0x858 + 4 * i, 0xff);
+	}
+	wr(p + 0x828, 1); wr(p + 0x828, 0);
+	lmi_cc.phy_up = true;
+	hakios_tl("lmi-str: CSIPHY%u D-PHY up: ver=%#x/%#x/%#x cfg0=%#x settle=%u\n",
+	    phy_idx, rd(p + 0x00), rd(p + 0x04), rd(p + 0x08), rd(p + 0x814), settle);
+	return 0;
+}
+
+static int
+lmi_csiphy_up(unsigned phy_idx, bool cphy)
+{
+	vm_offset_t p = ml_io_map(LMI_CSIPHY_PHYS(phy_idx), 0x2000);
+	if (!p) return ENOMEM;
+	if (!cphy) return lmi_csiphy_up_dphy(p, phy_idx, lmi_cc.settle);
 	static const uint32_t irq_masks[11] = {
 		0xff, 0xff, 0xfb, 0xff, 0x7f, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff,
 	};
@@ -362,7 +417,7 @@ lmi_csiphy_down(void)
 	if (!lmi_cc.phy_up) {
 		return;
 	}
-	p = ml_io_map(LMI_CSIPHY0, 0x2000);
+	p = ml_io_map(LMI_CSIPHY_PHYS(lmi_cc.phy_idx), 0x2000);
 	if (p) {
 		wr(p + 0x814, 0); wr(p + 0x818, 0); wr(p + 0x81c, 0); wr(p + 0x800, 0);
 	}
@@ -393,7 +448,7 @@ lmi_isp_ids(void)
 }
 
 static int
-lmi_clocks_prepare(void)
+lmi_clocks_prepare(unsigned phy_idx)
 {
 	vm_offset_t cc = ml_io_map(LMI_CAMCC_PHYS, LMI_CAMCC_SIZE);
 	int rc;
@@ -408,7 +463,7 @@ lmi_clocks_prepare(void)
 	if ((rc = lmi_refgen(true))) {
 		return rc;
 	}
-	if ((rc = lmi_clocks_up(cc))) {
+	if ((rc = lmi_clocks_up(cc, phy_idx))) {
 		lmi_clocks_down(cc);
 		(void)lmi_refgen(false);
 		return rc;
@@ -583,10 +638,11 @@ lmi_clocks_prepare(void)
 }
 
 static int
-lmi_csiphy_prepare(unsigned settle)
+lmi_csiphy_prepare(unsigned phy_idx, bool cphy, unsigned settle)
 {
+	lmi_cc.phy_idx = phy_idx;
 	lmi_cc.settle = settle ? settle : 0x22;
-	return lmi_csiphy_up();
+	return lmi_csiphy_up(phy_idx, cphy);
 }
 
 static void

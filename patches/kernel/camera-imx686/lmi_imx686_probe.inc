@@ -45,6 +45,9 @@ extern int umi_rpmh_camera_arc_lookup(const char *, uint32_t, uint32_t *, uint32
 extern void umi_rpmh_camera_arc_dump(void);
 extern int umi_camera_tpg_lmi(void);
 extern int umi_camera_sensor_release(void);
+extern int umi_camera_sensor_start(vm_offset_t, vm_offset_t, unsigned, unsigned, unsigned, unsigned, unsigned, uint32_t, bool);
+extern int umi_camera_sensor_wait(unsigned, int (*)(void));
+extern int umi_camera_sensor_ife_arm(void);
 extern int lmi_cam_alloc_ring(unsigned, unsigned, unsigned);
 extern void lmi_cam_register_dev(void);
 extern void lmi_ios_enable(void);
@@ -53,6 +56,10 @@ extern bool lmi_ios_wait_wanted(void);
 extern void lmi_ios_note_session_end(bool, bool);
 extern void lmi_ios_request_quiesce(void);
 extern void lmi_ios_set_af_state(bool, uint32_t);
+extern void lmi_ios_set_sensor_params(uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern void lmi_ios_init_default_sensor(uint32_t);
+extern uint32_t lmi_ios_active_req_sensor(void);
 /* The CPAS ife2-rdi-all-wr port is on cam_hf_0 in the lmi device tree. */
 #define LMI_SENSOR_HF_AXI 1
 
@@ -108,7 +115,146 @@ lmi_arc_preflight(void)
 #endif
 
 #include "lmi_imx686_tables.h"
+#include "lmi_ov13b10_tables.h"
+#include "lmi_ov08a10_tables.h"
+#include "lmi_s5k3t2_tables.h"
 #include "lmi_imx686_frame.inc"
+
+#define LMI_TILE_NORTH 0
+#define LMI_TILE_SOUTH 1
+struct lmi_sensor_desc {
+	uint32_t id;
+	const char *name;
+	uint8_t slave;
+	uint16_t id_reg, id_val;
+	uint8_t phy_idx, lanes, settle;
+	bool cphy, has_af, is_sony, is_samsung;
+	uint32_t lane_cfg;
+	uint8_t cci_sda, cci_scl;
+	uint8_t rst_tile, rst_pin;
+	uint8_t vana_tile, vana_pin;
+	uint8_t cust_tile, cust_pin;
+	uint8_t mclk_pin, mclk_idx;
+	uint8_t vdig_rail, vio_rail;
+	uint32_t width, height, stride, bayer, line_ns;
+	uint32_t min_fl, def_fl, max_fl, def_exp, margin;
+	uint32_t gain_unity, gain_max, def_gain;
+	const struct lmi_sensor_entry *init_tbl; unsigned init_n;
+	const struct lmi_sensor_entry *mode_tbl; unsigned mode_n;
+	/* a second mode the wide camera can stream instead (cam_wide16=1): IMX686's 2x2 binned 4624x3472 */
+	const struct lmi_sensor_entry *alt_tbl; unsigned alt_n;
+	uint32_t alt_width, alt_height, alt_stride, alt_line_ns;
+	uint32_t alt_min_fl, alt_def_fl, alt_max_fl, alt_def_exp;
+	const struct lmi_sensor_entry *on_tbl;
+	const struct lmi_sensor_entry *off_tbl;
+};
+
+
+/* cam_wide16=1: the wide camera streams its 2x2 binned 16MP mode (4624x3472) instead of the 2312x1300 one. */
+static bool
+lmi_wide16_on(void)
+{
+	static int32_t cached = -1;
+	uint32_t on = 0;
+
+	if (cached < 0) {
+		cached = (PE_parse_boot_argn("cam_wide16", &on, sizeof(on)) && on != 0) ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+static const struct lmi_sensor_desc lmi_sensors[4] = {
+	{
+		.id = 1, .name = "wide", .slave = LMI_IMX686_SLAVE,
+		.id_reg = LMI_IMX686_ID_REG, .id_val = LMI_IMX686_ID,
+		.phy_idx = 0, .lanes = 3, .settle = 0x0e, .cphy = true, .has_af = true, .is_sony = true,
+		.lane_cfg = 0x210,
+		.cci_sda = 101, .cci_scl = 102,
+		.rst_tile = LMI_TILE_NORTH, .rst_pin = 109,
+		.vana_tile = LMI_TILE_NORTH, .vana_pin = 12,
+		.cust_tile = LMI_TILE_NORTH, .cust_pin = 11,
+		.mclk_pin = 94, .mclk_idx = 0, .vdig_rail = 2, .vio_rail = 1,
+		.width = 2312, .height = 1300, .stride = 2896, .bayer = 0, .line_ns = 5935,
+		.min_fl = 0x15f0u, .def_fl = 0x15f0u, .max_fl = 0xfff0u, .def_exp = 0x15b0u, .margin = 64,
+		.gain_unity = 32, .gain_max = 512, .def_gain = 128,
+		.init_tbl = lmi_imx686_init, .init_n = 505,
+		.mode_tbl = lmi_imx686_mode3, .mode_n = 108,
+		.alt_tbl = lmi_imx686_mode1, .alt_n = 108,
+		.alt_width = 4624, .alt_height = 3472, .alt_stride = 5792, .alt_line_ns = 9469,
+		.alt_min_fl = 3520, .alt_def_fl = 3520, .alt_max_fl = 0xfff0u, .alt_def_exp = 3456,
+		.on_tbl = lmi_imx686_stream_on, .off_tbl = lmi_imx686_stream_off,
+	},
+	{
+		.id = 2, .name = "front", .slave = 0x56,
+		.id_reg = 0x0000, .id_val = 0x3142,
+		.phy_idx = 5, .lanes = 4, .settle = 0x13, .cphy = false, .has_af = false, .is_samsung = true,
+		.lane_cfg = 0x3210,
+		/* DT: qcom,cam-sensor@2 (csiphy5) has cci-master = 1 and no cci-device,
+		 * so it sits on CCI0 master 1 = TLMM 103/104, not CCI1 (107/108). */
+		.cci_sda = 103, .cci_scl = 104,
+		.rst_tile = LMI_TILE_NORTH, .rst_pin = 93,
+		.vana_tile = LMI_TILE_NORTH, .vana_pin = 15,
+		.cust_tile = LMI_TILE_NORTH, .cust_pin = 0xff,
+		.mclk_pin = 97, .mclk_idx = 3, .vdig_rail = 6, .vio_rail = 1,
+		.width = 1280, .height = 720, .stride = 1600, .bayer = 1, .line_ns = 8400,
+		.min_fl = 992, .def_fl = 3968, .max_fl = 0xfff0u, .def_exp = 3900, .margin = 16,
+		.gain_unity = 32, .gain_max = 512, .def_gain = 128,
+		.init_tbl = lmi_s5k3t2_init, .init_n = 281,
+		.mode_tbl = lmi_s5k3t2_mode2, .mode_n = 66,
+		.on_tbl = lmi_s5k3t2_stream_on, .off_tbl = lmi_s5k3t2_stream_off,
+	},
+	{
+		.id = 3, .name = "ultra", .slave = 0x10,
+		.id_reg = 0x300b, .id_val = 0x0d42,
+		.phy_idx = 1, .lanes = 4, .settle = 0x13, .cphy = false, .has_af = false,
+		.lane_cfg = 0x3210,
+		.cci_sda = 107, .cci_scl = 108,
+		.rst_tile = LMI_TILE_SOUTH, .rst_pin = 91,
+		.vana_tile = LMI_TILE_SOUTH, .vana_pin = 63,
+		.cust_tile = LMI_TILE_NORTH, .cust_pin = 0xff,
+		.mclk_pin = 96, .mclk_idx = 2, .vdig_rail = 5, .vio_rail = 1,
+		.width = 2104, .height = 1560, .stride = 2640, .bayer = 3, .line_ns = 10430,
+		.min_fl = 1598, .def_fl = 3196, .max_fl = 0x7ff0u, .def_exp = 3100, .margin = 8,
+		.gain_unity = 32, .gain_max = 496, .def_gain = 128,
+		.init_tbl = lmi_ov13b10_init, .init_n = 127,
+		.mode_tbl = lmi_ov13b10_mode1, .mode_n = 41,
+		.on_tbl = lmi_ov13b10_stream_on, .off_tbl = lmi_ov13b10_stream_off,
+	},
+	{
+		.id = 4, .name = "tele", .slave = 0x36,
+		.id_reg = 0x300b, .id_val = 0x0841,
+		.phy_idx = 4, .lanes = 4, .settle = 0x0e, .cphy = false, .has_af = false,
+		.lane_cfg = 0x3210,
+		.cci_sda = 101, .cci_scl = 102,
+		.rst_tile = LMI_TILE_NORTH, .rst_pin = 92,
+		.vana_tile = LMI_TILE_NORTH, .vana_pin = 15,
+		.cust_tile = LMI_TILE_NORTH, .cust_pin = 0xff,
+		.mclk_pin = 98, .mclk_idx = 4, .vdig_rail = 4, .vio_rail = 1,
+		.width = 1632, .height = 1224, .stride = 2048, .bayer = 0, .line_ns = 11270,
+		.min_fl = 2956, .def_fl = 2956, .max_fl = 0x7ff0u, .def_exp = 2900, .margin = 8,
+		.gain_unity = 32, .gain_max = 496, .def_gain = 128,
+		.init_tbl = lmi_ov08a10_init, .init_n = 232,
+		.mode_tbl = NULL, .mode_n = 0,
+		.on_tbl = lmi_ov08a10_stream_on, .off_tbl = lmi_ov08a10_stream_off,
+	},
+};
+static const struct lmi_sensor_desc *lmi_active_desc = &lmi_sensors[0];
+static vm_offset_t lmi_south;
+
+static vm_offset_t
+lmi_tile_pin(uint8_t tile, unsigned pin)
+{
+	return (tile == LMI_TILE_SOUTH ? lmi_south : lmi_tile) + 0x1000UL * pin;
+}
+
+static void
+lmi_tile_gpio_out(uint8_t tile, unsigned pin, bool high)
+{
+	vm_offset_t p = lmi_tile_pin(tile, pin);
+	uint32_t cfg = rd(p);
+	wr(p + 4, high ? 2u : 0u);
+	wr(p, ((cfg & ~0x3ffu) | 0x200u) | ((cfg & 0x800u) ? 0x1000u : 0));
+}
 
 static bool
 lmi_sensor_write(uint8_t slave, uint16_t reg, uint16_t val, uint8_t data_bytes)
@@ -317,31 +463,58 @@ lmi_imx686_set_focus(uint32_t pos)
 int
 lmi_imx686_set_ae(uint32_t frame_lines, uint32_t exp_lines, uint32_t gain_q32)
 {
-	if (!cci.ready) return ENXIO;
-	uint32_t code = (gain_q32 <= 32u) ? 0u : (1024u - (1024u * 32u) / gain_q32);
-	if (code > 0x03c0u) code = 0x03c0u;
-	bool ok = lmi_sensor_write(LMI_IMX686_SLAVE, 0x0104, 1, 1);
-	ok = ok && lmi_sensor_write(LMI_IMX686_SLAVE, 0x0340, (uint16_t)frame_lines, 2);
-	ok = ok && lmi_sensor_write(LMI_IMX686_SLAVE, 0x0202, (uint16_t)exp_lines, 2);
-	ok = ok && lmi_sensor_write(LMI_IMX686_SLAVE, 0x0204, (uint16_t)code, 2);
-	ok = ok && lmi_sensor_write(LMI_IMX686_SLAVE, 0x0104, 0, 1);
+	if (!cci.ready || !lmi_active_desc) return ENXIO;
+	uint8_t sl = lmi_active_desc->slave;
+	if (lmi_active_desc->is_sony) {
+		uint32_t code = (gain_q32 <= 32u) ? 0u : (1024u - (1024u * 32u) / gain_q32);
+		if (code > 0x03c0u) code = 0x03c0u;
+		bool ok = lmi_sensor_write(sl, 0x0104, 1, 1);
+		ok = ok && lmi_sensor_write(sl, 0x0340, (uint16_t)frame_lines, 2);
+		ok = ok && lmi_sensor_write(sl, 0x0202, (uint16_t)exp_lines, 2);
+		ok = ok && lmi_sensor_write(sl, 0x0204, (uint16_t)code, 2);
+		ok = ok && lmi_sensor_write(sl, 0x0104, 0, 1);
+		return ok ? 0 : EIO;
+	}
+	if (lmi_active_desc->is_samsung) {
+		uint32_t code = gain_q32 < 32u ? 32u : (gain_q32 > 512u ? 512u : gain_q32);
+		bool ok = lmi_sensor_write(sl, 0x0104, 1, 1);
+		ok = ok && lmi_sensor_write(sl, 0x0340, (uint16_t)frame_lines, 2);
+		ok = ok && lmi_sensor_write(sl, 0x0202, (uint16_t)exp_lines, 2);
+		ok = ok && lmi_sensor_write(sl, 0x0204, (uint16_t)code, 2);
+		ok = ok && lmi_sensor_write(sl, 0x0104, 0, 1);
+		return ok ? 0 : EIO;
+	}
+	/* OmniVision OV13B10 / OV08A10: 0x380e/f VTS, 0x3501/2 exposure lines, 0x3508/9 gain. */
+	uint32_t ov_gain = (gain_q32 < 32u ? 32u : gain_q32) << 3;
+	if (ov_gain > 0x0f80u) ov_gain = 0x0f80u;
+	bool ok = lmi_sensor_write(sl, 0x380e, (uint16_t)frame_lines, 2);
+	ok = ok && lmi_sensor_write(sl, 0x3501, (uint16_t)exp_lines, 2);
+	ok = ok && lmi_sensor_write(sl, 0x3508, (uint16_t)ov_gain, 2);
 	return ok ? 0 : EIO;
+}
+
+static int
+lmi_table_load_slave(uint8_t slave, const struct lmi_sensor_entry *table, unsigned count, const char *name)
+{
+	for (unsigned i = 0; i < count; ++i) {
+		if (table[i].reg == 0x0000 && slave == 0x56) continue;
+		if (!lmi_sensor_write(slave, table[i].reg, table[i].val, table[i].data_bytes)) {
+			hakios_tl("lmi-id-v1 table %s stopped at %u/%u reg=%#06x\n", name, i, count, table[i].reg);
+			return EIO;
+		}
+		if (table[i].delay_us) {
+			if (table[i].delay_us >= 1000) delay_for_interval(table[i].delay_us / 1000, NSEC_PER_MSEC);
+			else delay(table[i].delay_us);
+		}
+	}
+	hakios_tl("lmi-id-v1 table %s wrote %u entries\n", name, count);
+	return 0;
 }
 
 static int
 lmi_table_load(const struct lmi_sensor_entry *table, unsigned count, const char *name)
 {
-	for (unsigned i = 0; i < count; ++i) {
-		if (!lmi_sensor_write(LMI_IMX686_SLAVE, table[i].reg, table[i].val, table[i].data_bytes)) {
-			hakios_tl("lmi-id-v1 table %s stopped at %u/%u reg=%#06x\n", name, i, count, table[i].reg);
-			return EIO;
-		}
-		if (table[i].delay_us) {
-			delay(table[i].delay_us);
-		}
-	}
-	hakios_tl("lmi-id-v1 table %s wrote %u entries\n", name, count);
-	return 0;
+	return lmi_table_load_slave(LMI_IMX686_SLAVE, table, count, name);
 }
 
 /* Wait for sensor standby before permitting the DMA owner to release its CB. */
@@ -349,9 +522,10 @@ static int
 lmi_sensor_standby_checked(void)
 {
 	uint8_t mode = 0xff;
-	if (lmi_table_load(lmi_imx686_stream_off, 1, "off")) return EIO;
+	if (!lmi_active_desc) return 0;
+	if (lmi_table_load_slave(lmi_active_desc->slave, lmi_active_desc->off_tbl, 1, "off")) return EIO;
 	delay_for_interval(30, NSEC_PER_MSEC);
-	return lmi_sensor_read8(LMI_IMX686_SLAVE, 0x0100, &mode) && !(mode & 1u) ? 0 : EIO;
+	return lmi_sensor_read8(lmi_active_desc->slave, 0x0100, &mode) && !(mode & 1u) ? 0 : EIO;
 }
 
 static void
@@ -398,48 +572,92 @@ lmi_id_wait(vm_offset_t addr, uint32_t mask, uint32_t want)
 	return false;
 }
 
+static const struct lmi_sensor_desc *
+lmi_desc_by_id(uint32_t id)
+{
+	for (unsigned i = 0; i < 4; ++i) {
+		if (lmi_sensors[i].id == id) return &lmi_sensors[i];
+	}
+	return &lmi_sensors[0];
+}
+
+static uint32_t
+lmi_parse_default_sensor(void)
+{
+	char sbuf[32] = {0};
+	uint32_t val = 1;
+	if (PE_parse_boot_argn("cam_sensor", sbuf, sizeof(sbuf))) {
+		if (strcmp(sbuf, "front") == 0 || strcmp(sbuf, "s5k3t2") == 0 || strcmp(sbuf, "2") == 0) return 2;
+		if (strcmp(sbuf, "ultra") == 0 || strcmp(sbuf, "ov13b10") == 0 || strcmp(sbuf, "3") == 0) return 3;
+		if (strcmp(sbuf, "tele") == 0 || strcmp(sbuf, "ov08a10") == 0 || strcmp(sbuf, "4") == 0) return 4;
+		if (strcmp(sbuf, "wide") == 0 || strcmp(sbuf, "imx686") == 0 || strcmp(sbuf, "1") == 0) return 1;
+	} else if (PE_parse_boot_argn("cam_sensor", &val, sizeof(val)) && val >= 1 && val <= 4) {
+		return val;
+	}
+	return 1;
+}
+
 static int
-lmi_imx686_run_session(bool ios_mode)
+lmi_sensor_run_session(bool ios_mode, uint32_t sensor_id, bool probe_only)
 {
 #if LMI_TPG_TEST
-	/* CSID test pattern -> IFE-lite -> SMMU -> memory, no sensor access at all. */
 	hakios_tl("lmi-id-v1 tpg-test begin (sensor sequence skipped)\n");
-	(void)ios_mode;
+	(void)ios_mode; (void)sensor_id; (void)probe_only;
 	int tpg_rc = umi_camera_tpg_lmi();
 	hakios_tl("lmi-id-v1 tpg-test end rc=%d\n", tpg_rc);
 	return tpg_rc;
 #else
-	/* Hold bus votes until after the last CamCC read. Save only registers that we own. */
+	const struct lmi_sensor_desc *desc = lmi_desc_by_id(sensor_id);
+	uint32_t cci_sda = desc->cci_sda, cci_scl = desc->cci_scl;
 	static vm_offset_t gcc_base, cc;
-	static const unsigned pins[] = { LMI_PIN_RESET, LMI_PIN_VANA_SW, LMI_PIN_CUSTOM1_SW, LMI_PIN_MCLK0 };
-	uint32_t cfg[4], latch[4], ahb0 = 0, xo0 = 0, gd = 0, rcfg = 0;
+	uint8_t tiles[4] = { desc->rst_tile, desc->vana_tile, desc->cust_tile, LMI_TILE_NORTH };
+	unsigned pins[4] = { desc->rst_pin, desc->vana_pin, desc->cust_pin, desc->mclk_pin };
+	uint32_t cfg[4] = {0}, latch[4] = {0}, ahb0 = 0, xo0 = 0, gd = 0, rcfg = 0;
+	bool pin_valid[4] = { true, true, desc->cust_pin != 0xff, true };
 	bool arc = false, bus = false, domain = false, root = false, branch = false;
 	bool dig = false, vio = false, pins_owned = false, cci_owned = false;
 	bool stream_owned = false, path_owned = false, sensor_streaming = false, hf_owned = false;
 	uint16_t id[2] = {0, 0};
 	int rc = EIO, cleanup = 0;
 	const char *where = "map";
-	uint32_t stage = LMI_ID_STAGE;
+	uint32_t stage = probe_only ? 3 : LMI_ID_STAGE;
+	uint32_t mclk_cmd = 0x5000u + 0x1cu * desc->mclk_idx;
+	uint32_t mclk_cfg = mclk_cmd + 4u;
+	uint32_t mclk_cbcr = mclk_cmd + 0x18u;
 
-	if (!ios_mode) (void)PE_parse_boot_argn("cam_stage", &stage, sizeof(stage));
+	if (!ios_mode && !probe_only) (void)PE_parse_boot_argn("cam_stage", &stage, sizeof(stage));
 	if (stage > 6) stage = 6;
-	hakios_tl("lmi-id-v1 begin stage=%u ios=%u\n", stage, ios_mode);
+	lmi_active_desc = desc;
+	hakios_tl("lmi-id-v1 begin sensor=%s(%u) stage=%u ios=%u probe=%u\n",
+	    desc->name, desc->id, stage, ios_mode, probe_only);
+	{
+		uint32_t ov_sda = 0, ov_scl = 0;
+		if (PE_parse_boot_argn("cam_cci_sda", &ov_sda, sizeof(ov_sda)) && ov_sda >= 60 && ov_sda <= 120) {
+			cci_sda = ov_sda;
+		}
+		if (PE_parse_boot_argn("cam_cci_scl", &ov_scl, sizeof(ov_scl)) && ov_scl >= 60 && ov_scl <= 120) {
+			cci_scl = ov_scl;
+		}
+		if (cci_sda != desc->cci_sda || cci_scl != desc->cci_scl) {
+			hakios_tl("lmi-probe: %s CCI pins overridden to %u/%u (default %u/%u)\n",
+			    desc->name, cci_sda, cci_scl, desc->cci_sda, desc->cci_scl);
+		}
+	}
 	if (!lmi_tile) lmi_tile = ml_io_map(LMI_CAM_TILE, 0x70000);
+	if (!lmi_south) lmi_south = ml_io_map(0x0f500000UL, 0xa0000);
 	if (!gcc_base) gcc_base = ml_io_map(0x00100000, 0xc000);
 	if (!cc) cc = ml_io_map(LMI_CAMCC_PHYS, LMI_CAMCC_SIZE);
-	if (!lmi_tile || !gcc_base || !cc) { rc = ENOMEM; goto out; }
+	if (!lmi_tile || !lmi_south || !gcc_base || !cc) { rc = ENOMEM; goto out; }
 	for (unsigned i = 0; i < 4; ++i) {
-		vm_offset_t p = lmi_tile + 0x1000UL * pins[i];
+		if (!pin_valid[i]) continue;
+		vm_offset_t p = lmi_tile_pin(tiles[i], pins[i]);
 		cfg[i] = rd(p); latch[i] = rd(p + 4) & 2u;
-		hakios_tl("lmi-id-v1 gpio%u cfg=%#x out=%u\n", pins[i], cfg[i], latch[i] >> 1);
 		if (cfg[i] == ~0u || (i != 3 && ((cfg[i] & 0x3cu) || ((cfg[i] & 512u) && latch[i])))) {
+			hakios_tl("lmi-id-v1 pin-busy %s tile=%u gpio%u cfg=%#x out=%u\n",
+			    desc->name, tiles[i], pins[i], cfg[i], latch[i] >> 1);
 			where = "pin-busy"; rc = EBUSY; goto out;
 		}
 	}
-	if (!ios_mode) (void)lmi_arc_preflight();
-	/* Stock keeps cx.lvl at 256 whenever the phone runs and lifts mmcx.lvl to 128 while a
-	 * camera is open. Both rails parent the CamCC clock island, so voting them at the
-	 * levels the stock camera path uses is the difference from the resets seen before. */
 	where = "cx-acquire";
 	if (LMI_VOTE_MASK & LMI_VOTE_CX) {
 		if ((rc = umi_rpmh_level("cx.lvl", LMI_CX_LEVEL))) goto out;
@@ -456,325 +674,180 @@ lmi_imx686_run_session(bool ios_mode)
 	wr(gcc_base + 0xb008, ahb0 | 1u); wr(gcc_base + 0xb040, xo0 | 1u); delay(10);
 	if (!(rd(gcc_base + 0xb008) & 1u) || !(rd(gcc_base + 0xb040) & 1u)) goto out;
 	where = "mclk-busy";
-	if (rd(cc + 0x5018) & 1u) { rc = EBUSY; goto out; }
-	gd = rd(cc + LMI_TITAN_TOP_GDSCR); rcfg = rd(cc + 0x5004);
+	if (rd(cc + mclk_cbcr) & 1u) { rc = EBUSY; goto out; }
+	gd = rd(cc + LMI_TITAN_TOP_GDSCR); rcfg = rd(cc + mclk_cfg);
 	if (gd == ~0u || rcfg == ~0u) goto out;
-	/* If collapse is already deasserted but the island is still off, ownership is ambiguous. */
 	if (!(gd & 0x80000000u) && !(gd & 1u)) { where = "domain-transition"; rc = EBUSY; goto out; }
 	if (!(gd & 0x80000000u)) {
 		where = "power-domain"; domain = true;
 		wr(cc + LMI_TITAN_TOP_GDSCR, gd & ~1u);
 		if (!lmi_id_wait(cc + LMI_TITAN_TOP_GDSCR, 1u << 31, 1u << 31)) goto out;
 	}
-	if (stage < 2) { where = "stage-1-only"; rc = 0; goto out; }
 	where = "board-switches"; pins_owned = true;
-	lmi_gpio_out(pins[0], false); delay(1000);
-	if (LMI_POWER_MASK & LMI_POWER_VANA) { lmi_gpio_out(pins[1], true); delay(135); }
-	if (LMI_POWER_MASK & LMI_POWER_CUSTOM1) { lmi_gpio_out(pins[2], true); delay(135); }
-	for (unsigned i = 0; i < 3; ++i) {
-		vm_offset_t p = lmi_tile + 0x1000UL * pins[i];
-		uint32_t state = rd(p + 4);
-		bool driven = i == 0 || (i == 1 && (LMI_POWER_MASK & LMI_POWER_VANA)) ||
-		    (i == 2 && (LMI_POWER_MASK & LMI_POWER_CUSTOM1));
-		hakios_tl("lmi-id-v1 switch gpio%u cfg=%#x io=%#x\n", pins[i], rd(p), state);
-		if (!driven) continue;
-		if ((state & 2u) != (i ? 2u : 0u) || !(rd(p) & 512u)) goto out;
-	}
-	where = "ldof1";
+	lmi_tile_gpio_out(tiles[0], pins[0], false); delay(1000);
+	if (LMI_POWER_MASK & LMI_POWER_VANA) { lmi_tile_gpio_out(tiles[1], pins[1], true); delay(135); }
+	if (pin_valid[2] && (LMI_POWER_MASK & LMI_POWER_CUSTOM1)) { lmi_tile_gpio_out(tiles[2], pins[2], true); delay(135); }
+	where = "vdig";
 	if (LMI_POWER_MASK & LMI_POWER_VDIG) {
-		if ((rc = umi_rpmh_camera_vreg(2, true))) goto out;
+		if ((rc = umi_rpmh_camera_vreg(desc->vdig_rail, true))) goto out;
 		dig = true;
 	}
-	where = "ldof7";
+	where = "vio";
 	if (LMI_POWER_MASK & LMI_POWER_VIO) {
-		if ((rc = umi_rpmh_camera_vreg(1, true))) goto out;
+		if ((rc = umi_rpmh_camera_vreg(desc->vio_rail, true))) goto out;
 		vio = true; delay(1000);
 	}
 	where = "mclk-update"; rc = EIO; root = true;
-	wr(cc + 0x5004, (rcfg & ~0x371fu) | 1u);
-	wr(cc + 0x5000, rd(cc + 0x5000) | 1u);
-	if (!lmi_id_wait(cc + 0x5000, 1u, 0)) goto out;
+	wr(cc + mclk_cfg, (rcfg & ~0x371fu) | 1u);
+	wr(cc + mclk_cmd, rd(cc + mclk_cmd) | 1u);
+	if (!lmi_id_wait(cc + mclk_cmd, 1u, 0)) goto out;
 	where = "mclk-branch"; branch = true;
-	wr(cc + 0x5018, rd(cc + 0x5018) | 1u);
-	if (!lmi_id_wait(cc + 0x5018, 0x80000001u, 1u)) goto out;
-	vm_offset_t pclk = lmi_tile + 0x1000UL * pins[3];
+	wr(cc + mclk_cbcr, rd(cc + mclk_cbcr) | 1u);
+	if (!lmi_id_wait(cc + mclk_cbcr, 0x80000001u, 1u)) goto out;
+	vm_offset_t pclk = lmi_tile_pin(LMI_TILE_NORTH, pins[3]);
 	wr(pclk, (cfg[3] & ~0x3ffu) | (3u << 6) | (1u << 2) | ((cfg[3] & 0x800u) ? 0x1000u : 0));
 	if ((rd(pclk) & 0x3ffu) != 0xc4u) { where = "mclk-pin"; goto out; }
-	hakios_tl("lmi-id-v1 MCLK branch=%#x GPIO94=%#x\n", rd(cc + 0x5018), rd(pclk));
-	lmi_gpio_out(pins[0], true); delay(3000);
+	lmi_tile_gpio_out(tiles[0], pins[0], true); delay(3000);
 	if (stage < 3) { where = "stage-2-only"; rc = 0; goto out; }
 	where = "cci-idle";
-	if (!cci_prepare()) goto out;
+	if (!cci_prepare_bus(cci_sda, cci_scl, LMI_CAM_TILE)) goto out;
 	cci_owned = true;
+	hakios_tl("lmi-probe: %s cci pins %u/%u idle sda=%u scl=%u\n", desc->name,
+	    cci_sda, cci_scl, (unsigned)(rd(cci.sda + 4) & 1u), (unsigned)(rd(cci.scl + 4) & 1u));
 	where = "cci-read";
+	if (desc->is_samsung) { (void)lmi_sensor_write(desc->slave, 0x6028, 0x4000, 2); }
 	for (unsigned i = 0; i < 2; ++i) {
-		if (!lmi_sensor_read16(LMI_IMX686_SLAVE, LMI_IMX686_ID_REG, &id[i])) goto out;
-		hakios_tl("lmi-id-v1 sensor reg=0016 sample=%u value=%#06x\n", i, id[i]);
+		if (!lmi_sensor_read16(desc->slave, desc->id_reg, &id[i])) {
+			id[i] = 0; break;
+		}
 	}
-	rc = (id[0] == LMI_IMX686_ID && id[1] == id[0]) ? 0 : ENODEV; where = "identify";
-	if (stage >= 4 && rc == 0) {
+	rc = (id[0] == desc->id_val && id[1] == id[0]) ? 0 : ENODEV;
+	hakios_tl("lmi-probe: %s slave=%#x reg=%#06x got=%#06x/%#06x expect=%#06x rc=%d\n",
+	    desc->name, desc->slave, desc->id_reg, id[0], id[1], desc->id_val, rc);
+	if (rc != 0 && cci.ready) {
+		unsigned ack_n = 0;
+		for (uint32_t a = 0x08; a <= 0x77; a++) {
+			bool ack = cci_start() && cci_write((uint8_t)(a << 1)) == CCI_ACK;
+			(void)cci_stop();
+			if (ack) {
+				ack_n++;
+				hakios_tl("lmi-probe: %s bus ack at 7bit=%#04x (8bit=%#04x)\n",
+				    desc->name, a, a << 1);
+			}
+		}
+		hakios_tl("lmi-probe: %s bus scan on %u/%u found %u device(s)\n",
+		    desc->name, cci_sda, cci_scl, ack_n);
+	}
+	if (probe_only || rc != 0) goto out;
+	if (stage >= 4 && desc->id == 1) {
 		uint16_t id_after = 0;
-
 		where = "table-load";
 		lmi_imx686_load_and_check(&id_after, &rc);
-		where = "table-verify";
 		id[0] = id_after;
+	} else if (stage >= 4) {
+		where = "sensor-init";
+		rc = lmi_table_load_slave(desc->slave, desc->init_tbl, desc->init_n, desc->name);
 	}
 	if (stage >= 5 && rc == 0) {
 		where = "clocks";
-		rc = lmi_clocks_prepare();
+		rc = lmi_clocks_prepare(desc->phy_idx);
 		stream_owned = rc == 0;
-		if (stream_owned) {
-			/* Compare the sensor clock path with uisp_probe() before arming any DMA. */
-			hakios_tl("lmi-id-v1 axi-preflight hf_b02c=%#x sf_b030=%#x camnoc_c114=%#x stage=%u\n",
-			    rd(gcc_base + 0xb02c), rd(gcc_base + 0xb030), rd(cc + 0xc114), stage);
-		}
-		if (rc) {
-			hakios_tl("lmi-str: clock prepare failed errno=%d\n", rc);
-		}
 	}
-#if LMI_PROBE_CLIENTS
-	if (rc == 0) {
-		/* Which client blocks of the full IFE480 accept a write? A marker in
-		 * image_addr is enough: a live WM keeps it, an absent one returns 0. */
-		vm_offset_t f = ml_io_map(0x0acb4000UL, 0x10000);
-
-		if (f) {
-			hakios_tl("lmi-probe: full ife ver=%#x titan=%#x\n", rd(f + 0x00), rd(f + 0x04));
-			for (unsigned n = 0; n < 32; ++n) {
-				uint32_t off = 0xac00u + 0x100u * n;
-				uint32_t before = rd(f + off + 4);
-				wr(f + off + 4, 0xcafe0000u | n);
-				uint32_t after = rd(f + off + 4);
-				if (after != before) {
-					hakios_tl("lmi-probe: client %u (%#x) addr %#x -> %#x\n", n, off, before, after);
-				}
-			}
-			hakios_tl("lmi-probe: done\n");
-		}
-	}
-#endif
 	if (stage >= 6 && rc == 0) {
-		extern int umi_camera_sensor_start(vm_offset_t, vm_offset_t, unsigned, unsigned,
-		    unsigned, unsigned, unsigned, uint32_t, bool);
-		extern int umi_camera_sensor_wait(unsigned, int (*)(void));
-		extern int umi_camera_sensor_ife_arm(void);
-#if LMI_FULL_ISP
-		vm_offset_t isp = ml_io_map(0x0acb4000UL, 0x10000);	/* ife0; csid0 sits at 0xacb5200 */
-		vm_offset_t csid_isp = ml_io_map(0x0acb5200UL, 0x1000);
-
-		/* Reading an unpowered block is what resets this phone: check the full
-		 * IFE's version before writing anything and fall back to the lite pair if
-		 * it does not answer. */
-		if (isp) {
-			uint32_t ver = rd(isp + 0x00), titan = rd(isp + 0x04);
-
-			hakios_tl("lmi-str: full ife0 version %#x titan %#x\n", ver, titan);
-			if (ver == 0 || ver == 0xffffffffu) {
-				hakios_tl("lmi-str: the full IFE0 does not answer; using the lite pair\n");
-				isp = ml_io_map(LMI_IFELITE, 0x2200);
-				csid_isp = isp ? isp + 0x200 : 0;
-			}
-		}
-#else
 		vm_offset_t isp = ml_io_map(LMI_IFELITE, 0x2200);
 		vm_offset_t csid_isp = isp ? isp + 0x200 : 0;
-#endif
+		const struct lmi_sensor_entry *mtbl = desc->mode_tbl;
+		unsigned mn = desc->mode_n;
+		uint32_t mw = desc->width, mh = desc->height, mst = desc->stride, mln = desc->line_ns;
+		uint32_t mnf = desc->min_fl, mdf = desc->def_fl, mxf = desc->max_fl, mde = desc->def_exp;
 
-		where = "mode3";
-		rc = lmi_table_load(lmi_imx686_mode3, 108, "mode3");
-#if LMI_SLOW_FRAME
-		/* Frame length lines: 8000 instead of the mode's ~1350, so a frame takes
-		 * ~6x longer. If the write master is starved by the frame rate, this is
-		 * what gives it room. */
-		if (rc == 0) {
-			(void)lmi_sensor_write(LMI_IMX686_SLAVE, 0x0340, (uint8_t)(LMI_SLOW_LINES >> 8), 1);
-			(void)lmi_sensor_write(LMI_IMX686_SLAVE, 0x0341, (uint8_t)(LMI_SLOW_LINES & 0xff), 1);
-			hakios_tl("lmi-id-v1 frame length set to %u lines\n", (unsigned)LMI_SLOW_LINES);
+		if (desc->id == 1 && desc->alt_tbl && lmi_wide16_on()) {
+			mtbl = desc->alt_tbl; mn = desc->alt_n;
+			mw = desc->alt_width; mh = desc->alt_height; mst = desc->alt_stride; mln = desc->alt_line_ns;
+			mnf = desc->alt_min_fl; mdf = desc->alt_def_fl; mxf = desc->alt_max_fl; mde = desc->alt_def_exp;
+			hakios_tl("lmi-cam: wide 16MP mode: %ux%u stride %u line_ns %u\n", mw, mh, mst, mln);
 		}
-#endif
-#if LMI_SMALL_FRAME
-		/* Shrink the sensor's output to a small frame: separates "write master
-		 * cannot carry 3.7 MB" from "the CSID never delivers the data". */
-		if (rc == 0) {
-			/* A 640x480 frame: the crop window, the output size and the line
-			 * length all have to agree, or the sensor keeps its mode's size. */
-			static const struct { uint16_t reg, val; } small[] = {
-				{ 0x0342, 0x0a00 },	/* line length in pixels */
-				{ 0x0344, 0x0000 }, { 0x0346, 0x027f },	/* X start / end */
-				{ 0x0348, 0x0000 }, { 0x034a, 0x01df },	/* Y start / end */
-				{ 0x034c, 0x0280 }, { 0x034e, 0x01e0 },	/* X / Y output size */
-			};
-
-			for (unsigned i = 0; i < sizeof(small) / sizeof(small[0]); ++i) {
-				(void)lmi_sensor_write(LMI_IMX686_SLAVE, small[i].reg,
-				    (uint8_t)(small[i].val >> 8), 1);
-				(void)lmi_sensor_write(LMI_IMX686_SLAVE, small[i].reg + 1,
-				    (uint8_t)(small[i].val & 0xff), 1);
-			}
-			hakios_tl("lmi-id-v1 sensor shrunk to 640x480 (line %#x)\n", 0x0a00);
+		if (mtbl && mn) {
+			where = "mode";
+			rc = lmi_table_load_slave(desc->slave, mtbl, mn, "mode");
 		}
-#endif
 		if (rc == 0 && isp) {
+			lmi_ios_set_sensor_params(desc->id, desc->bayer, mnf, mdf,
+			    mxf, mde, desc->margin, mln,
+			    desc->gain_unity, desc->gain_max, desc->def_gain);
 			where = "path-arm";
-#if LMI_SMALL_FRAME
-			rc = umi_camera_sensor_start(isp, csid_isp, 640, 480, 800, 0, 3, 0x210, true);
-#else
-			rc = umi_camera_sensor_start(isp, csid_isp, LMI_MODE3_WIDTH, LMI_MODE3_HEIGHT,
-			    LMI_MODE3_STRIDE, 0, 3, 0x210, LMI_SENSOR_CPHY);
-#endif
+			rc = umi_camera_sensor_start(isp, csid_isp, mw, mh,
+			    mst, desc->phy_idx, desc->lanes, desc->lane_cfg, desc->cphy);
 			path_owned = rc == 0;
 		} else if (!isp) {
 			rc = ENOMEM;
 		}
-/* 1 = do not configure the IFE or its write master at all: this tells whether
- * the bus's "frame complete" bit belongs to the write master or to the camif. */
-/* 1 = halt and resume the RDI once the bus is armed, so the path starts in the
- * same order the working test-generator path uses. */
-/* 1 = hold the RDI in halt through the PHY bring-up and resume it as the very
- * last write before stream-on, which is where the vendor driver does it. */
-#ifndef LMI_RDI_RESUME_LAST
-#define LMI_RDI_RESUME_LAST	1
-#endif
-#ifndef LMI_RDI_REARM_AFTER_IFE
-#define LMI_RDI_REARM_AFTER_IFE	0
-#endif
-/* 1 = clear the CSID RX/RDI status after the PHY is up and before stream-on,
- * which is where both reference implementations do it. */
-#ifndef LMI_CSID_CLEAR_BEFORE_STREAM
-#define LMI_CSID_CLEAR_BEFORE_STREAM	1
-#endif
-#ifndef LMI_SKIP_WM_ARM
-#define LMI_SKIP_WM_ARM	0
-#endif
-		if (path_owned && rc == 0 && LMI_SENSOR_HF_AXI) {
-			/* The CB is installed; verify all four lite writers are idle before enabling its external port. */
+		if (path_owned && rc == 0) {
 			for (unsigned n = 0; n < 4; n++) {
 				if (rd(isp + 0x1c00u + n * 0x100u) & 1u) { rc = EBUSY; goto out; }
 			}
 			uint32_t hf = rd(gcc_base + 0xb02c);
 			where = "hf-axi";
 			if (hf == ~0u) { rc = EIO; goto out; }
-			if (!(hf & 1u)) {
-				hf_owned = true;
-				wr(gcc_base + 0xb02c, hf | 1u);
+			if (!(hf & 1u)) { hf_owned = true; wr(gcc_base + 0xb02c, hf | 1u); }
+			if (!lmi_id_wait(gcc_base + 0xb02c, 0x80000001u, 1u)) { rc = ETIMEDOUT; goto out; }
+		}
+		if (rc == 0) { where = "ife-arm"; rc = umi_camera_sensor_ife_arm(); }
+		if (rc == 0) { extern int umi_camera_sensor_csid_config(void); where = "csid-config"; rc = umi_camera_sensor_csid_config(); }
+		if (rc == 0) { where = "csiphy"; rc = lmi_csiphy_prepare(desc->phy_idx, desc->cphy, desc->settle); }
+		if (rc == 0) { extern int umi_camera_csid_clear(void); where = "csid-clear"; rc = umi_camera_csid_clear(); }
+		if (rc == 0) { extern int umi_camera_sensor_rdi_rearm(void); where = "rdi-resume"; rc = umi_camera_sensor_rdi_rearm(); }
+		if (rc == 0) {
+			if (desc->id == 1) {
+				(void)lmi_sensor_write(desc->slave, 0x0600, 0, 1);
+				(void)lmi_sensor_write(desc->slave, 0x0601, 0, 1);
 			}
-			if (!lmi_id_wait(gcc_base + 0xb02c, 0x80000001u, 1u)) {
-				rc = ETIMEDOUT; goto out;
-			}
-		}
-		if (path_owned) hakios_tl("lmi-id-v1 HF test=%u before WM hf=%#x sf=%#x\n", LMI_SENSOR_HF_AXI,
-		    rd(gcc_base + 0xb02c), rd(gcc_base + 0xb030));
-#if !LMI_SKIP_WM_ARM
-		if (rc == 0) {
-			where = "ife-arm";
-			rc = umi_camera_sensor_ife_arm();
-		}
-#endif
-#if LMI_CSID_CONFIG_AFTER_IFE
-		/* The reference order: the IFE reset and bus init first, then the
-		 * receiver and RDI0, then the write master, then the PHY. */
-		if (rc == 0) {
-			extern int umi_camera_sensor_csid_config(void);
-
-			where = "csid-config";
-			rc = umi_camera_sensor_csid_config();
-		}
-#endif
-		if (rc == 0) {
-			where = "csiphy";
-			rc = lmi_csiphy_prepare(LMI_SETTLE);
-		}
-#if LMI_CSID_CLEAR_BEFORE_STREAM
-		/* The reference order is: configure, clear the CSID's latched status,
-		 * then start the sensor. */
-		if (rc == 0) {
-			extern int umi_camera_csid_clear(void);
-
-			where = "csid-clear";
-			rc = umi_camera_csid_clear();
-		}
-#endif
-#if LMI_RDI_RESUME_LAST
-		/* Vendor order: the receiver, the camif, the write master and its first
-		 * address are all up before the RDI is resumed; the resume is the last
-		 * register write ahead of the sensor's stream-on. */
-		if (rc == 0) {
-			where = "rdi-resume";
-			extern int umi_camera_sensor_rdi_rearm(void);
-
-			rc = umi_camera_sensor_rdi_rearm();
-		}
-#endif
-		if (rc == 0) {
-			/* Scene capture, then a deliberate analog-gain boost: the lit run was still
-			 * pinned near the black level, so prove the gain path moves the picture. */
-			uint8_t pat = 0xff;
-			where = "scene-select";
-			if (!lmi_sensor_write(LMI_IMX686_SLAVE, 0x0600, 0, 1) ||
-			    !lmi_sensor_write(LMI_IMX686_SLAVE, 0x0601, 0, 1) ||
-			    !lmi_sensor_read8(LMI_IMX686_SLAVE, 0x0601, &pat) || pat) { rc = EIO; goto out; }
-			hakios_tl("lmi-id-v1 scene select 0601=%#x\n", pat);
 			where = "gain";
 			if (ios_mode) {
-				uint32_t fl = 0x15f0u, exp = 0x15b0u, g = 128u;
+				uint32_t fl = desc->def_fl, exp = desc->def_exp, g = desc->def_gain;
 				lmi_ios_get_ae(&fl, &exp, &g);
 				if (lmi_imx686_set_ae(fl, exp, g)) { rc = EIO; goto out; }
-				lmi_af_up();
-			} else {
-				/* Sony gain code: 1024 - 1024/gain, so 0x0380 is about 8x. */
-				if (!lmi_sensor_write(LMI_IMX686_SLAVE, 0x0204, 0x03, 1) ||
-				    !lmi_sensor_write(LMI_IMX686_SLAVE, 0x0205, 0x80, 1)) { rc = EIO; goto out; }
-				{
-					uint8_t g0 = 0, g1 = 0;
-					(void)lmi_sensor_read8(LMI_IMX686_SLAVE, 0x0204, &g0);
-					(void)lmi_sensor_read8(LMI_IMX686_SLAVE, 0x0205, &g1);
-					hakios_tl("lmi-id-v1 gain 0205:0204=%#04x (about %.1fx)\n",
-					    (g0 << 8) | g1, 1024.0 / (1024.0 - ((g0 << 8) | g1)));
-				}
+				if (desc->has_af) lmi_af_up();
+				else lmi_ios_set_af_state(false, 0);
 			}
 			where = "stream-on";
-			rc = lmi_table_load(lmi_imx686_stream_on, 1, "on") ? EIO : 0;
+			rc = lmi_table_load_slave(desc->slave, desc->on_tbl, 1, "on") ? EIO : 0;
 			sensor_streaming = rc == 0;
 		}
 		if (rc == 0) {
 			where = "frame-wait";
 			rc = umi_camera_sensor_wait(ios_mode ? 0 : 2000, lmi_sensor_standby_checked);
-			/* wait issues stream-off before validating the DMA buffer. */
 			sensor_streaming = false;
 		}
-		if (sensor_streaming) {
-			(void)lmi_table_load(lmi_imx686_stream_off, 1, "off");
-			sensor_streaming = false;
-		}
-		(void)path_owned;
+		if (sensor_streaming) { (void)lmi_table_load_slave(desc->slave, desc->off_tbl, 1, "off"); sensor_streaming = false; }
 	}
 out:
-	if (sensor_streaming) (void)lmi_table_load(lmi_imx686_stream_off, 1, "off");
+	if (sensor_streaming) (void)lmi_table_load_slave(desc->slave, desc->off_tbl, 1, "off");
 	if (path_owned && umi_camera_sensor_release()) cleanup = EIO;
 	if (hf_owned) {
 		wr(gcc_base + 0xb02c, rd(gcc_base + 0xb02c) & ~1u);
-		if (!lmi_id_wait(gcc_base + 0xb02c, 0x80000001u, 0x80000000u)) cleanup = EIO;
-		hakios_tl("lmi-id-v1 hf restore b02c=%#x\n", rd(gcc_base + 0xb02c));
+		(void)lmi_id_wait(gcc_base + 0xb02c, 0x80000001u, 0x80000000u);
 	}
 	if (stream_owned) lmi_stream_down();
 	if (ios_mode) lmi_af_down();
 	if (cci_owned) cci_restore();
-	if (pins_owned) { lmi_gpio_out(pins[0], false); delay(1000); }
+	if (pins_owned) { lmi_tile_gpio_out(tiles[0], pins[0], false); delay(1000); }
 	if (branch) {
-		wr(cc + 0x5018, rd(cc + 0x5018) & ~1u);
-		if (!lmi_id_wait(cc + 0x5018, 0x80000001u, 0x80000000u)) cleanup = EIO;
+		wr(cc + mclk_cbcr, rd(cc + mclk_cbcr) & ~1u);
+		if (!lmi_id_wait(cc + mclk_cbcr, 0x80000001u, 0x80000000u)) cleanup = EIO;
 	}
 	if (root) {
-		wr(cc + 0x5004, rcfg); wr(cc + 0x5000, rd(cc + 0x5000) | 1u);
-		if (!lmi_id_wait(cc + 0x5000, 1u, 0)) cleanup = EIO;
+		wr(cc + mclk_cfg, rcfg); wr(cc + mclk_cmd, rd(cc + mclk_cmd) | 1u);
+		if (!lmi_id_wait(cc + mclk_cmd, 1u, 0)) cleanup = EIO;
 	}
-	if (vio && umi_rpmh_camera_vreg(1, false)) cleanup = EIO;
-	if (dig && umi_rpmh_camera_vreg(2, false)) cleanup = EIO;
+	if (vio && umi_rpmh_camera_vreg(desc->vio_rail, false)) cleanup = EIO;
+	if (dig && umi_rpmh_camera_vreg(desc->vdig_rail, false)) cleanup = EIO;
 	if (pins_owned) {
-		lmi_gpio_out(pins[2], false); lmi_gpio_out(pins[1], false);
+		if (pin_valid[2]) lmi_tile_gpio_out(tiles[2], pins[2], false);
+		lmi_tile_gpio_out(tiles[1], pins[1], false);
 		for (unsigned i = 4; i-- > 0;) {
-			vm_offset_t p = lmi_tile + 0x1000UL * pins[i];
+			if (!pin_valid[i]) continue;
+			vm_offset_t p = lmi_tile_pin(tiles[i], pins[i]);
 			wr(p + 4, latch[i]); wr(p, cfg[i]);
 			if ((rd(p) & 0x13ffu) != (cfg[i] & 0x13ffu) || (rd(p+4) & 2u) != latch[i]) cleanup = EIO;
 		}
@@ -790,7 +863,8 @@ out:
 		wr(gcc_base+0xb008, (rd(gcc_base+0xb008) & ~1u) | (ahb0 & 1u));
 	}
 	if (arc && domain_ok && umi_rpmh_level("mmcx.lvl", 0)) cleanup = EIO;
-	hakios_tl("lmi-id-v1 end step=%s rc=%d cleanup=%d id=%#06x/%#06x\n", where, rc, cleanup, id[0], id[1]);
+	hakios_tl("lmi-id-v1 end sensor=%s step=%s rc=%d cleanup=%d id=%#06x/%#06x\n",
+	    desc->name, where, rc, cleanup, id[0], id[1]);
 	return rc ? rc : cleanup;
 #endif
 }
@@ -798,18 +872,51 @@ out:
 static int
 lmi_imx686_verify(void)
 {
-	return lmi_imx686_run_session(false);
+	return lmi_sensor_run_session(false, lmi_parse_default_sensor(), false);
+}
+
+static void
+lmi_popup_motor_guarded(bool raise)
+{
+	/* Safety interlock: requires explicit cam_popup_motor=1 boot-arg. */
+	static bool up;
+	uint32_t allow = 0;
+	int rc;
+
+	if (!PE_parse_boot_argn("cam_popup_motor", &allow, sizeof(allow)) || !allow) return;
+	if (raise == up) return;
+	hakios_popup_move_async(raise);   /* 540 ms of travel, in parallel with the session start */
+	rc = 0;
+	hakios_tl("lmi-popup: cam_popup_motor=1 raise=%u rc=%d\n", raise, rc);
+	if (rc == 0) up = raise;
+}
+
+static void
+lmi_probe_all_sensors(void)
+{
+	hakios_tl("lmi-probe-all: scanning all 4 K30 Pro Zoom camera sensors (motor untouched)\n");
+	for (unsigned i = 0; i < 4; ++i) {
+		int prc = lmi_sensor_run_session(false, lmi_sensors[i].id, true);
+		hakios_tl("lmi-probe-all: %s(%u) rc=%d\n", lmi_sensors[i].name, lmi_sensors[i].id, prc);
+	}
 }
 
 static void
 lmi_imx686_ios_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	hakios_tl("lmi-cam: iOS camera server ready\n");
+	uint32_t probe_all = 0;
+	if (PE_parse_boot_argn("cam_probe_all", &probe_all, sizeof(probe_all)) && probe_all) {
+		lmi_probe_all_sensors();
+	}
+	hakios_tl("lmi-cam: iOS camera server ready (default sensor=%u)\n", lmi_ios_active_req_sensor());
 	while (lmi_ios_wait_wanted()) {
-		int rc = lmi_imx686_run_session(true);
+		uint32_t sid = lmi_ios_active_req_sensor();
+		if (sid == 2) lmi_popup_motor_guarded(true);
+		int rc = lmi_sensor_run_session(true, sid, false);
+		if (sid == 2) lmi_popup_motor_guarded(false);
 		if (rc != 0) {
 			bool fatal = (rc == ETIMEDOUT);
-			hakios_tl("lmi-cam: session ended with rc=%d fatal=%u\n", rc, fatal);
+			hakios_tl("lmi-cam: session(%u) ended with rc=%d fatal=%u\n", sid, rc, fatal);
 			lmi_ios_note_session_end(fatal, !fatal);
 			if (!fatal) delay_for_interval(500, NSEC_PER_MSEC);
 		}
@@ -819,11 +926,55 @@ lmi_imx686_ios_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 static void
+lmi_popup_probe_readonly(void)
+{
+	vm_offset_t west = ml_io_map(0x0f100000UL, 0xa0000);
+	vm_offset_t south = ml_io_map(0x0f500000UL, 0xa0000);
+	vm_offset_t north = lmi_tile ? lmi_tile : ml_io_map(LMI_CAM_TILE, 0x70000);
+	static const struct { const char *name; uint8_t pin; } wpins[] = {
+		{ "dir", 137 }, { "pwren", 153 }, { "mode1", 154 }, { "mode0", 158 },
+	};
+	static const struct { const char *name; uint8_t pin; } npins[] = {
+		{ "front-rst", 93 }, { "tele-rst", 92 }, { "cci1-sda", 107 }, { "cci1-scl", 108 },
+	};
+	if (south) {
+		vm_offset_t p = south + 0x1000UL * 70;
+		hakios_tl("lmi-popup: sleep(south gpio70) cfg=%#x io=%#x\n", rd(p), rd(p + 4));
+	}
+	if (west) {
+		for (unsigned i = 0; i < sizeof(wpins) / sizeof(wpins[0]); ++i) {
+			vm_offset_t p = west + 0x1000UL * wpins[i].pin;
+			hakios_tl("lmi-popup: %s(west gpio%u) cfg=%#x io=%#x\n",
+			    wpins[i].name, wpins[i].pin, rd(p), rd(p + 4));
+		}
+	}
+	if (north) {
+		for (unsigned i = 0; i < sizeof(npins) / sizeof(npins[0]); ++i) {
+			vm_offset_t p = north + 0x1000UL * npins[i].pin;
+			hakios_tl("lmi-popup: %s(north gpio%u) cfg=%#x io=%#x\n",
+			    npins[i].name, npins[i].pin, rd(p), rd(p + 4));
+		}
+	}
+}
+
+static void
 lmi_imx686_ios_init(void)
 {
+	uint32_t popup_probe = 0;
+	if (PE_parse_boot_argn("cam_popup_probe", &popup_probe, sizeof(popup_probe)) && popup_probe) {
+		lmi_popup_probe_readonly();
+	}
+	uint32_t def_s = lmi_parse_default_sensor();
+	lmi_ios_init_default_sensor(def_s);
+	const struct lmi_sensor_desc *d = lmi_desc_by_id(def_s);
 	thread_t thread;
-	int alloc_rc = lmi_cam_alloc_ring(LMI_MODE3_WIDTH, LMI_MODE3_HEIGHT, LMI_MODE3_STRIDE);
-	hakios_tl("lmi-cam: prealloc ring rc=%d\n", alloc_rc);
+	uint32_t rw = d->width, rh = d->height, rs = d->stride;
+
+	if (d->id == 1 && d->alt_tbl && lmi_wide16_on()) {
+		rw = d->alt_width; rh = d->alt_height; rs = d->alt_stride;
+	}
+	int alloc_rc = lmi_cam_alloc_ring(rw, rh, rs);
+	hakios_tl("lmi-cam: prealloc ring (%s %ux%u) rc=%d\n", d->name, rw, rh, alloc_rc);
 	if (alloc_rc) {
 		lmi_ios_enable();
 		lmi_ios_note_session_end(true, false);

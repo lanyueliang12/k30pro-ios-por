@@ -21,5 +21,5 @@ static int lmi_touch_timing_ready(void) {
 }
 static void lmi_touch_edge_delay(void) {
     unsigned long long start=lmi_touch_counter();
-    while(lmi_touch_counter()-start<96) {}
+    while(lmi_touch_counter()-start<18) {} /* (k30 sysapp154) 0.94us + 1x MMIO (~350 kHz, FT3518 max 400 kHz) */
 }

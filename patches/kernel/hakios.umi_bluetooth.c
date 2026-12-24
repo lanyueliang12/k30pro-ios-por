@@ -50,7 +50,8 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern bool umi_wifi_is_board(void);
 extern void loader_return(void);
 extern int umi_rpmh_bluetooth_power(void);
-extern int umi_bluetooth_publish(const uint8_t address[6],const uint8_t commands[64]);
+extern int umi_bluetooth_publish(const uint8_t address[6],const uint8_t commands[64],uint32_t baud);
+extern int hakios_display_is_active(void);
 extern void umi_bluetooth_set_ready(bool ready);
 static uint32_t bt_read(vm_offset_t base, uint32_t offset)
 {
@@ -512,7 +513,7 @@ static void bt_control_worker(void *unused,wait_result_t result)
     static uint8_t receive[HAKIOS_BT_H4_MAX];
     unsigned receive_length=0;
     uint32_t generation=0;
-    unsigned commands=0;
+    unsigned commands=0, idle_polls=0;
     bool waking=false;
     uint64_t wake_deadline=0;
     for(;;) {
@@ -561,6 +562,8 @@ static void bt_control_worker(void *unused,wait_result_t result)
             if(state>0) worked=true;
             if(state>0 && receive_length>=7 && receive[0]==4 && receive[1]==0x0e && receive[6])
                 hakios_tl("UMI BT: HCI command rejected opcode=%#x status=%#x\n",bt_le16(receive+4),receive[6]);
+            else if(state>0 && receive_length>=7 && receive[0]==4 && receive[1]==0x0f && receive[3])
+                hakios_tl("UMI BT: HCI command status failed opcode=%#x status=%#x\n",bt_le16(receive+5),receive[3]);
         }
         if(!error) error=bt_service_ibs(bt_control_uart);
         if(error && !fault) {
@@ -573,7 +576,16 @@ static void bt_control_worker(void *unused,wait_result_t result)
             int queued=unit?ctl_enqueuedata(bt_control,unit,receive,receive_length,0):ENOTCONN;
             if(queued!=ENOBUFS) receive_length=0;
         }
-        delay(worked ? 20 : 1000);
+        if(worked || tx.complete || bt_ibs_ack_pending) {
+            idle_polls=0;
+            delay(20);
+        } else if(!unit) {
+            idle_polls=0;
+            delay(10000);
+        } else {
+            if(idle_polls<20) idle_polls++;
+            delay(idle_polls>=20 ? (hakios_display_is_active() ? 2000 : 5000) : 1000);
+        }
     }
 }
 static int bt_control_start(vm_offset_t uart)
@@ -592,7 +604,7 @@ static int bt_control_start(vm_offset_t uart)
     bt_control_termios.c_ispeed=bt_control_termios.c_ospeed=bt_baud;
     int error=ctl_register(&registration,&bt_control);
     if(error) return error;
-    error=umi_bluetooth_publish(bt_public_address,bt_supported_commands);
+    error=umi_bluetooth_publish(bt_public_address,bt_supported_commands,bt_baud);
     if(error) { ctl_deregister(bt_control); return error; }
     bt_control_uart=uart;
     bt_host_awake=false;

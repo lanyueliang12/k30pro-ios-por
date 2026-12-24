@@ -324,6 +324,7 @@ lmi_fw_bundle_file(const char *name, uint64_t *size)
 		{ "firmware-2.bin",   "FW2"    },   /* ath11k's container */
 		{ "firmware.bin",     "FW2"    },
 		{ "m3.bin",           "M3"     },
+		{ "bd_j11.elf",       "BDWLAN" },
 		{ "bd_j1gl.elf",      "BDWLAN" },
 		{ "bdwlan.elf",       "BDWLAN" },
 		{ "board.bin",        "BDWLAN" },

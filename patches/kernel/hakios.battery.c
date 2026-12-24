@@ -52,6 +52,21 @@ hakios_battery_temperature(void)
 	return battery_temperature_c;
 }
 
+/* Instantaneous battery power in milliwatts (negative or positive per firmware current sign). */
+int
+hakios_battery_power_mw(int *out_mv, int *out_ma, int *out_charging)
+{
+	int mv = battery_voltage_mv;
+	int ma = battery_current_ma;
+	int chg = battery_charging;
+
+	if (out_mv) *out_mv = mv;
+	if (out_ma) *out_ma = ma;
+	if (out_charging) *out_charging = chg;
+	if (mv <= 0) return 0;
+	return (int)(((int64_t)mv * (int64_t)ma) / 1000);
+}
+
 SYSCTL_DECL(_kern_hakios);              /* the node is drivers/core/hakios.platform.c's: every driver hangs its sysctls there */
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");

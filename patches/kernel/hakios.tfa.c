@@ -21,6 +21,7 @@
 #include <sys/systm.h>
 #include <sys/hakios.audio.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
@@ -50,6 +51,22 @@ static bool tfa_bring_up(uint8_t address);
 #define TFA_TDM2        0x21
 #define TFA_TDM3        0x22
 #define TFA_STATUS      0x10
+/* (k30 bili212-tfa3) Verified live TFA9874 volume/mute controls:
+ *   TDMSPKG = 0x6163 (reg 0x61 bits [9:6], 4-bit, larger = louder; tfa98xx.cnt default 4)
+ *   AMPE    = SYSCTRL (reg 0x00) bit 3 (0 = verified hardware mute; 0x13e0 MANMUTE is read-only)
+ *   AMPGAIN (reg 0x52 bits [12:5]) left untouched (verified no live effect in MANSTATE=9). */
+#define TFA_TDMSPKG_REG         0x61
+#define TFA_TDMSPKG_SHIFT       6u
+#define TFA_TDMSPKG_MASK        (0xfu << TFA_TDMSPKG_SHIFT)
+#define TFA_TDMSPKG_DEFAULT     4u
+#define TFA_AMPGAIN_REG         0x52
+#define TFA_AMPGAIN_SHIFT       5u
+#define TFA_AMPGAIN_MASK        (0xffu << TFA_AMPGAIN_SHIFT)
+#define TFA_AMPGAIN_CALL        24u   /* (k30 bili212-tfa5) 0x431c: unlocks audible TDMSPKG steps */
+#define TFA_AMPGAIN_DEFAULT     190u  /* (k30 bili212-tfa5) 0x57dc: V1.16 default for media playback */
+#define TFA_SYSCTRL_DCA         (1u << 4)
+#define TFA_SYSCTRL_AMPE        (1u << 3)
+#define TFA_SYSCTRL_PWDN        (1u << 0)
 #define TFA_TLMM_PHYS           0x0f900000UL
 #define TFA_TLMM_SIZE           0xa0000UL
 #define GPIO_CFG(n)             (0x1000u * (n))
@@ -81,6 +98,20 @@ static const struct {
 
 static vm_offset_t tfa_tlmm;
 static uint32_t tfa_probe_level;
+static bool tfa_configured;
+static LCK_GRP_DECLARE(tfa_lock_group, "hakios-tfa");
+static LCK_MTX_DECLARE(tfa_lock, &tfa_lock_group);
+
+/* (k30 bili212-tfa6) Verified on K30 Pro: TDMSPKG (ctrl_attr) is ATTENUATION (15=quietest, 0=loudest).
+ * Paired with AMPGAIN=24 (0x431c) during calls; step 0 also clears AMPE for hard mute. */
+static const uint8_t tfa_vol_tdmspkg[HAKIOS_VOICE_VOL_MAX + 1u] = {
+	15u, /* 0: mute (AMPE=0, max attenuation) */
+	15u, /* 1: quietest unmuted */
+	12u, /* 2: quiet */
+	8u,  /* 3: medium */
+	4u,  /* 4: default (matches lmi tfa98xx.cnt) */
+	0u,  /* 5: loudest (0 dB attenuation) */
+};
 
 static uint32_t
 tfa_rd(unsigned pin, unsigned off)
@@ -439,8 +470,10 @@ tfa_probe_thread(void *arg, int wait_result)
 
 	if (tfa_probe_level >= 5) {
 		hakios_tl("tfa: level %u: bringing the amplifier up\n", (unsigned)tfa_probe_level);
-		tfa_bring_up(TFA_I2C_ADDRESS);
-		hakios_tl("tfa: done\n");
+		lck_mtx_lock(&tfa_lock);
+		tfa_configured = tfa_bring_up(TFA_I2C_ADDRESS);
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: done (configured=%d)\n", tfa_configured ? 1 : 0);
 		thread_terminate(current_thread());
 	}
 
@@ -556,8 +589,8 @@ tfa_dump_regs(uint8_t address, const char *tag)
  * error, bit 7 the lost clock), 0x11 the stable clock (bit 7), TDMLUTER (bit 8) and the engage bit (bit 13).
  * 0x14 carries MANSTATE [6:3] (9 = operating) and CLKOOR (bit 2).
  */
-void
-hakios_tfa_report(const char *when)
+static void
+tfa_report_locked(const char *when)
 {
 	uint16_t s0 = 0, s1 = 0, s4 = 0, ctrl = 0, c1 = 0, irq = 0;
 
@@ -575,25 +608,289 @@ hakios_tfa_report(const char *when)
 	    s1, (s1 >> 6) & 1, (s1 >> 7) & 1, (s1 >> 8) & 1, (s1 >> 13) & 1, (s1 >> 14) & 1, (s1 >> 15) & 1, irq);
 }
 
+void
+hakios_tfa_report(const char *when)
+{
+	lck_mtx_lock(&tfa_lock);
+	if (tfa_tlmm == 0) {
+		lck_mtx_unlock(&tfa_lock);
+		return;
+	}
+	tfa_report_locked(when);
+	lck_mtx_unlock(&tfa_lock);
+}
+
+static bool
+tfa_apply_vol(uint32_t ampgain, uint32_t spg, bool unmute, uint32_t tag_step)
+{
+	uint16_t cur52 = 0, cur61 = 0, cur00 = 0;
+	uint16_t want52, want61, want00, rb52 = 0, rb61 = 0, rb00 = 0;
+	bool ok, wrote52 = false, wrote61 = false, wrote00 = false;
+
+	if (ampgain > 0xffu) {
+		ampgain = 0xffu;
+	}
+	if (spg > 0xfu) {
+		spg = 0xfu;
+	}
+
+	lck_mtx_lock(&tfa_lock);
+	if (tfa_tlmm == 0 || !tfa_configured) {
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: vol step %u skipped (tlmm=%p cfg=%d)\n",
+		    tag_step, (void *)tfa_tlmm, tfa_configured ? 1 : 0);
+		return false;
+	}
+
+	ok = tfa_read8(TFA_I2C_ADDRESS, TFA_AMPGAIN_REG, &cur52) &&
+	    tfa_read8(TFA_I2C_ADDRESS, TFA_TDMSPKG_REG, &cur61) &&
+	    tfa_read8(TFA_I2C_ADDRESS, TFA_SYSCTRL, &cur00);
+	if (ok) {
+		want52 = (uint16_t)((cur52 & ~TFA_AMPGAIN_MASK) |
+		    ((uint16_t)(ampgain << TFA_AMPGAIN_SHIFT) & TFA_AMPGAIN_MASK));
+		want61 = (uint16_t)((cur61 & ~TFA_TDMSPKG_MASK) |
+		    ((uint16_t)(spg << TFA_TDMSPKG_SHIFT) & TFA_TDMSPKG_MASK));
+		if (!unmute) {
+			want00 = (uint16_t)(cur00 & ~TFA_SYSCTRL_AMPE);
+		} else {
+			want00 = (uint16_t)((cur00 & ~(TFA_SYSCTRL_DCA | TFA_SYSCTRL_AMPE | TFA_SYSCTRL_PWDN)) |
+			    (TFA_SYSCTRL_DCA | TFA_SYSCTRL_AMPE));
+		}
+		if (want52 != cur52) {
+			ok = tfa_write8(TFA_I2C_ADDRESS, TFA_AMPGAIN_REG, want52);
+			wrote52 = true;
+		}
+		if (ok && want61 != cur61) {
+			ok = tfa_write8(TFA_I2C_ADDRESS, TFA_TDMSPKG_REG, want61);
+			wrote61 = true;
+		}
+		if (ok && want00 != cur00) {
+			ok = tfa_write8(TFA_I2C_ADDRESS, TFA_SYSCTRL, want00);
+			wrote00 = true;
+		}
+		if (wrote52 || wrote61 || wrote00) {
+			(void)tfa_read8(TFA_I2C_ADDRESS, TFA_AMPGAIN_REG, &rb52);
+			(void)tfa_read8(TFA_I2C_ADDRESS, TFA_TDMSPKG_REG, &rb61);
+			(void)tfa_read8(TFA_I2C_ADDRESS, TFA_SYSCTRL, &rb00);
+		} else {
+			rb52 = cur52;
+			rb61 = cur61;
+			rb00 = cur00;
+		}
+	}
+	lck_mtx_unlock(&tfa_lock);
+
+	hakios_tl("tfa: vol step %u -> AMP=%u TDMSPKG=%u AMPE=%u ok=%d w=%d/%d/%d (rb 52=%#06x 61=%#06x 00=%#06x)\n",
+	    tag_step, (unsigned)ampgain, (unsigned)spg, unmute ? 1u : 0u, ok ? 1 : 0,
+	    wrote52 ? 1 : 0, wrote61 ? 1 : 0, wrote00 ? 1 : 0, rb52, rb61, rb00);
+	return ok;
+}
+
+/* (k30 bili212-tfa5) Verified on K30 Pro: AMPGAIN=24 (0x431c) + TDMSPKG 0..15 + AMPE=0 mute. */
+bool
+hakios_tfa_set_volume(uint32_t step)
+{
+	if (step > HAKIOS_VOICE_VOL_MAX) {
+		step = HAKIOS_VOICE_VOL_MAX;
+	}
+	return tfa_apply_vol(TFA_AMPGAIN_CALL, tfa_vol_tdmspkg[step], step != 0u, step);
+}
+
+bool
+hakios_tfa_restore_volume(void)
+{
+	return tfa_apply_vol(TFA_AMPGAIN_DEFAULT, TFA_TDMSPKG_DEFAULT, true, HAKIOS_VOICE_VOL_DEFAULT);
+}
+
+static bool
+tfa_parse_u32(const char *s, bool default_hex, uint32_t *out, const char **next)
+{
+	uint32_t base = default_hex ? 16u : 10u, val = 0;
+	bool any = false;
+
+	while (*s == ' ' || *s == '\t') {
+		s++;
+	}
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		base = 16u;
+		s += 2;
+	}
+	for (;;) {
+		char c = *s;
+		uint32_t d;
+		if (c >= '0' && c <= '9') {
+			d = (uint32_t)(c - '0');
+		} else if (base == 16u && c >= 'a' && c <= 'f') {
+			d = (uint32_t)(c - 'a' + 10);
+		} else if (base == 16u && c >= 'A' && c <= 'F') {
+			d = (uint32_t)(c - 'A' + 10);
+		} else {
+			break;
+		}
+		if (d >= base) {
+			break;
+		}
+		val = val * base + d;
+		any = true;
+		s++;
+	}
+	if (!any) {
+		return false;
+	}
+	*out = val;
+	if (next != NULL) {
+		*next = s;
+	}
+	return true;
+}
+
+/* (k30 bili212-tfa2) Live USB serial console tool:
+ *   tfa [dump]        dump regs + status
+ *   tfa tdme          cycle reg 0x20 bit 4 (TDME 0->1)
+ *   tfa ampe <0|1>    set/clear SYSCTRL.AMPE (reg 0x00 bit 3)
+ *   tfa amp <0..255>  set AMPGAIN (reg 0x52 bits [12:5], decimal or 0x hex)
+ *   tfa spg <0..15>   set TDMSPKG (reg 0x61 bits [9:6])
+ *   tfa vol <0..5>    call hakios_tfa_set_volume(n)
+ *   tfa r <reg>       read 8-bit hex reg
+ *   tfa w <reg> <val> write 8-bit hex reg with 16-bit hex val
+ */
+void
+hakios_tfa_console(const char *arg)
+{
+	uint32_t a = 0, b = 0;
+	uint16_t cur = 0, rb = 0;
+	const char *p = arg ? arg : "";
+	bool ok;
+
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	if (*p == 0 || strcmp(p, "dump") == 0) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		tfa_dump_regs(TFA_I2C_ADDRESS, "con");
+		tfa_report_locked("con");
+		lck_mtx_unlock(&tfa_lock);
+		return;
+	}
+	if (strcmp(p, "tdme") == 0) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		ok = tfa_rmw8(TFA_I2C_ADDRESS, TFA_TDM1, 1u << 4, 0u);
+		ok = ok && tfa_rmw8(TFA_I2C_ADDRESS, TFA_TDM1, 1u << 4, 1u << 4);
+		tfa_report_locked("con-tdme");
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: con: tdme 0->1 ok=%d\n", ok ? 1 : 0);
+		return;
+	}
+	if (strncmp(p, "vol ", 4) == 0 && tfa_parse_u32(p + 4, false, &a, NULL)) {
+		(void)hakios_tfa_set_volume(a);
+		return;
+	}
+	if (strncmp(p, "ampe ", 5) == 0 && tfa_parse_u32(p + 5, false, &a, NULL)) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		ok = tfa_rmw8(TFA_I2C_ADDRESS, TFA_SYSCTRL, TFA_SYSCTRL_AMPE, a ? TFA_SYSCTRL_AMPE : 0u);
+		(void)tfa_read8(TFA_I2C_ADDRESS, TFA_SYSCTRL, &rb);
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: con: AMPE=%u ok=%d (00=%#06x)\n", a ? 1u : 0u, ok ? 1 : 0, rb);
+		return;
+	}
+	if (strncmp(p, "amp ", 4) == 0 && tfa_parse_u32(p + 4, false, &a, NULL) && a <= 0xffu) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		ok = tfa_rmw8(TFA_I2C_ADDRESS, TFA_AMPGAIN_REG, TFA_AMPGAIN_MASK,
+		    (uint16_t)(a << TFA_AMPGAIN_SHIFT));
+		(void)tfa_read8(TFA_I2C_ADDRESS, TFA_AMPGAIN_REG, &rb);
+		(void)tfa_read8(TFA_I2C_ADDRESS, TFA_SYSCTRL, &cur);
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: con: AMPGAIN=%u(%#x) ok=%d (52=%#06x 00=%#06x)\n", a, a, ok ? 1 : 0, rb, cur);
+		return;
+	}
+	if (strncmp(p, "spg ", 4) == 0 && tfa_parse_u32(p + 4, false, &a, NULL) && a <= 0xfu) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		ok = tfa_rmw8(TFA_I2C_ADDRESS, 0x61, 0xfu << 6, (uint16_t)(a << 6));
+		(void)tfa_read8(TFA_I2C_ADDRESS, 0x61, &rb);
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: con: TDMSPKG=%u ok=%d (61=%#06x)\n", a, ok ? 1 : 0, rb);
+		return;
+	}
+	if (strncmp(p, "r ", 2) == 0 && tfa_parse_u32(p + 2, true, &a, NULL) && a <= 0xffu) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		ok = tfa_read8(TFA_I2C_ADDRESS, (uint8_t)a, &rb);
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: con: r[%#04x] ok=%d val=%#06x\n", a, ok ? 1 : 0, rb);
+		return;
+	}
+	if (strncmp(p, "w ", 2) == 0 && tfa_parse_u32(p + 2, true, &a, &p) && a <= 0xffu &&
+	    tfa_parse_u32(p, true, &b, NULL) && b <= 0xffffu) {
+		lck_mtx_lock(&tfa_lock);
+		if (tfa_tlmm == 0) {
+			lck_mtx_unlock(&tfa_lock);
+			hakios_tl("tfa: con: tlmm not mapped\n");
+			return;
+		}
+		ok = tfa_write8(TFA_I2C_ADDRESS, (uint8_t)a, (uint16_t)b);
+		(void)tfa_read8(TFA_I2C_ADDRESS, (uint8_t)a, &rb);
+		lck_mtx_unlock(&tfa_lock);
+		hakios_tl("tfa: con: w[%#04x]=%#06x ok=%d (rb=%#06x)\n", a, b, ok ? 1 : 0, rb);
+		return;
+	}
+	hakios_tl("tfa: con: usage: tfa [dump | tdme | ampe 0|1 | amp 0..255 | spg 0..15 | vol 0..5 | r HEX | w HEX HEX]\n");
+}
+
 /* Called once ADSP PRI_MI2S (3.072 MHz BCK + 48 kHz WS) is running to engage TFA9874 cleanly. */
 void
 hakios_tfa_engage(const char *when)
 {
 	uint16_t dummy = 0;
 
+	lck_mtx_lock(&tfa_lock);
+	if (tfa_tlmm == 0) {
+		lck_mtx_unlock(&tfa_lock);
+		return;
+	}
 	/* Cycle TDME 0->1 and clear sticky IRQ flags (0x44) now that BCK/WS are running */
 	(void)tfa_rmw8(TFA_I2C_ADDRESS, TFA_TDM1, 1u << 4, 0u);
 	(void)tfa_rmw8(TFA_I2C_ADDRESS, TFA_TDM1, 1u << 4, 1u << 4);
 	(void)tfa_write8(TFA_I2C_ADDRESS, 0x44, 0x00ff);
 	/* Re-assert MANSCONF=1 and DCA=1 AMPE=1 PWDN=0 now that external BCK/WS are stable */
 	(void)tfa_rmw8(TFA_I2C_ADDRESS, 0x01, 1u << 2, 1u << 2);
-	(void)tfa_rmw8(TFA_I2C_ADDRESS, TFA_SYSCTRL, (1u << 4) | (1u << 3) | (1u << 0), (1u << 4) | (1u << 3));
+	(void)tfa_rmw8(TFA_I2C_ADDRESS, TFA_SYSCTRL, TFA_SYSCTRL_DCA | TFA_SYSCTRL_AMPE | TFA_SYSCTRL_PWDN,
+	    TFA_SYSCTRL_DCA | TFA_SYSCTRL_AMPE);
 	/* Sticky status flags in 0x10/0x11 are clear-on-read; read once to clear boot NOCLK, then wait & report */
 	(void)tfa_read8(TFA_I2C_ADDRESS, 0x10, &dummy);
 	(void)tfa_read8(TFA_I2C_ADDRESS, 0x11, &dummy);
 	delay(20000);
 	tfa_dump_regs(TFA_I2C_ADDRESS, when);
-	hakios_tfa_report(when);
+	tfa_report_locked(when);
+	lck_mtx_unlock(&tfa_lock);
 }
 
 static bool
@@ -669,7 +966,7 @@ tfa_bring_up(uint8_t address)
 		    (sysctrl >> 4) & 1, (sysctrl >> 3) & 1, sysctrl & 1);
 	}
 	tfa_dump_regs(address, "configured");
-	hakios_tfa_report("configured");
+	tfa_report_locked("configured");
 	return ok;
 }
 

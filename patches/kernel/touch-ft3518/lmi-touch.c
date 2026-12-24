@@ -42,6 +42,12 @@ extern int lmi_shim_boot_arg(const char *, void *, int);
 extern void *lmi_shim_current_thread(void);
 extern int lmi_shim_terminate(void *);
 extern void lmi_shim_touch_post(u32, u32, u32, u32);
+extern int lmi_shim_screen_off(void);
+extern int lmi_shim_irq_init(volatile u32 *gpio39_pin);
+extern int lmi_shim_irq_wait(u32 timeout_us);
+extern int lmi_shim_i2c_init(volatile u32 *sda_pin, volatile u32 *scl_pin);
+extern int lmi_shim_i2c_read_reg(u8 reg, u8 *data, int count);
+extern int lmi_shim_i2c_write_reg(u8 reg, const u8 *data, int count);
 extern void *lmi_shim_user_regs(void *);
 extern int lmi_shim_thread_info(void *,int,int *,u32 *);
 /* a page that survives the run, for the numbers a photo cannot show */
@@ -165,13 +171,21 @@ static void fence(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 /* GPIO36 = SE13 IO0/SDA, GPIO37 = SE13 IO1/SCL.
  * Drive only low; release high by clearing OE, retaining pull/drive fields.
  */
+static u32 k30_line_cfg_hi[2], k30_line_cfg_lo[2];
+static int k30_line_ready[2];
 static void line(struct bus *b, int i, int high) {
-    /* Board DT active pins have external pull-ups; add weak internal pull-up
-     * for cold-boot diagnosis, while retaining open-drain output behavior.
-     */
-    u32 cfg = (b->cfg[i] & ~((15u << 2) | (1u << 9) | 3u)) | 3u;
-    b->pin[i][1] = b->io[i] & ~2u;
-    b->pin[i][0] = cfg | (high ? 0 : 1u << 9);
+    if (__builtin_expect(i < 2 && k30_line_ready[i], 1)) {
+        b->pin[i][0] = high ? k30_line_cfg_hi[i] : k30_line_cfg_lo[i];
+    } else {
+        u32 cfg = (b->cfg[i] & ~((15u << 2) | (1u << 9) | 3u)) | 3u;
+        b->pin[i][1] = b->io[i] & ~2u;
+        if (i < 2) {
+            k30_line_cfg_hi[i] = cfg;
+            k30_line_cfg_lo[i] = cfg | (1u << 9);
+            k30_line_ready[i] = 1;
+        }
+        b->pin[i][0] = cfg | (high ? 0 : 1u << 9);
+    }
     fence(); lmi_touch_edge_delay();
 }
 static int level(struct bus *b, int i) { return b->pin[i][1] & 1; }
@@ -205,6 +219,8 @@ static int receive(struct bus *b,u8 *out,int last) {
     line(b,1,0); line(b,0,1); *out=v; return 1;
 }
 static int read_reg(struct bus *b,u8 reg,u8 *data,int count) {
+    int hr=lmi_shim_i2c_read_reg(reg,data,count);
+    if(hr>=0) return hr;
     int ok=start(b) && send(b,0x70) && send(b,reg) && start(b) && send(b,0x71);
     for(int i=0;ok && i<count;i++)ok=receive(b,&data[i],i==count-1);
     stop(b); return ok;
@@ -220,6 +236,8 @@ static int read_reg(struct bus *b,u8 reg,u8 *data,int count) {
  * each byte the same way a read does.
  */
 static int write_reg(struct bus *b,u8 reg,const u8 *data,int count) {
+    int hr=lmi_shim_i2c_write_reg(reg,data,count);
+    if(hr>=0) return hr;
     int ok=start(b) && send(b,0x70) && send(b,reg);
     for(int i=0;ok && i<count;i++)ok=send(b,data[i]);
     stop(b); return ok;
@@ -423,6 +441,9 @@ void lmi_touch_thread(void *unused,int result) {
     int a=read_reg(&b,0xa3,&id,1),c=read_reg(&b,0x9f,&id2,1);
     lmi_touch_note("i2c_ack", (u32)(a|(c<<1)));
     lmi_touch_note("chip_id", ((u32)id<<8)|id2);
+    if (a && c && id==0x54 && id2==0x52) {
+        (void)lmi_shim_i2c_init(b.pin[0], b.pin[1]);
+    }
     /*
      * Put the answer on the panel. The console is off by then, so this is the
      * only way to read it without a loader round trip: the top two lines say what
@@ -480,11 +501,13 @@ void lmi_touch_thread(void *unused,int result) {
             log_line(scanning ? "LMI_TOUCH_SCANNING\n" : "LMI_TOUCH_STANDBY\n");
         }
         log_line("LMI_TOUCH_READY\n");
+        int irq_ok = lmi_shim_irq_init(b.pin[3]);
         u32 active=0,x[10]={0},y[10]={0},bad=0,reports=0;
         /* Bounded iteration count; native RAM return timer bounds boot runtime.
          * Polling errors stop the driver after 8 consecutive failures.
          */
         int first_sample=1;
+        int was_off=0;
         /*
          * For as long as the phone is up, not 4000 polls.
          *
@@ -514,10 +537,34 @@ void lmi_touch_thread(void *unused,int result) {
                 log_line("LMI_TOUCH_BUDGET_UP\n");
                 loader_return_now();
             }
+            if (lmi_shim_screen_off()) {
+                for(int f=0;f<10;f++)if(active&(1u<<f))touch_post(3,f,x[f],y[f]);
+                active=0;
+                was_off=1;
+                pause_us(80000);
+                continue;
+            }
+            if (was_off) {
+                was_off=0;
+                pause_us(120000);
+                {
+                    u8 wid=0, wid2=0;
+                    int wa=read_reg(&b,0xA3,&wid,1);
+                    int wc=read_reg(&b,0x9F,&wid2,1);
+                    if (!(wa && wc && wid==0x54 && wid2==0x52) && mode>=3) {
+                        output(&b,2,0); pause_us(5000);
+                        output(&b,2,1); pause_us(150000);
+                    }
+                    int sc = touch_start_scanning(&b);
+                    log_line(sc ? "LMI_TOUCH_RESUME_SCANNING\n" : "LMI_TOUCH_RESUME_STANDBY\n");
+                }
+            }
             /* Read the 3-byte header first. Avoid a 63-byte bit-banged
              * transfer when no valid frame exists, preserving startup CPU.
              */
-            if(!read_reg(&b,0,data,active?63:3)) {
+            u64 rd_t0 = lmi_touch_counter();
+            int rd_bytes = active ? 63 : 3;
+            if(!read_reg(&b,0,data,rd_bytes)) {
                 if(!bad)log_line("LMI_TOUCH_REPORT_READ_FAILED\n");
                 /*
                  * Keep polling through a run of failed reads.
@@ -590,15 +637,23 @@ void lmi_touch_thread(void *unused,int result) {
              * Only an idle count-zero header can skip reading the slots.
              */
             if(!(data[2]&15) && !active) {
-                bad=0;pause_us(level(&b,3)==0?12000:30000);continue;
+                bad=0;
+                if (irq_ok && level(&b,3)!=0) { lmi_shim_irq_wait(100000); }
+                else { pause_us(level(&b,3)==0?2000:15000); }
+                continue;
             }
             /* Cold-boot report area reads FF with correct runtime ID/FW/vendor.
              * Vendor reads only on IRQ; FF may persist until the first touch.
              * Polling must wait, not exit before the desktop.
              */
-            if((data[2]&15)>10) { bad=0;pause_us(level(&b,3)==0?12000:60000);continue; }
+            if((data[2]&15)>10) {
+                bad=0;
+                if (irq_ok && level(&b,3)!=0) { lmi_shim_irq_wait(50000); }
+                else { pause_us(level(&b,3)==0?4000:25000); }
+                continue;
+            }
             if((!active && !read_reg(&b,0,data,63)) || (data[2]&15)>10) {
-                pause_us(50000);continue;
+                pause_us(10000);continue;
             }
             int valid=1;
             for(int k=0;k<10;k++) {
@@ -622,7 +677,14 @@ void lmi_touch_thread(void *unused,int result) {
                 }
             }
             for(int f=0;f<10;f++)if((active&~next)&(1u<<f))touch_post(3,f,x[f],y[f]);
-            active=next; pause_us(12000);
+            active=next;
+            if (active && irq_ok) {
+                /* Wait briefly if IRQ stays low, otherwise block until next hardware IRQ frame. */
+                if (level(&b,3)==0) pause_us(11500);
+                else lmi_shim_irq_wait(14000);
+            } else {
+                pause_us(active?8000:4000);
+            }
             /*
              * End the run from here if the loader asked for it.
              *

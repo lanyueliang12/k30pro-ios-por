@@ -51,6 +51,7 @@ extern void hakios_tl(const char *, ...) __printflike(1, 2);
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.audio.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -352,6 +353,7 @@ static struct button {
 	bool            live;           /* it has been seen released */
 	bool            last;           /* the look before this one */
 	bool            down;           /* as reported */
+	bool            swallowed;      /* (k30 sysapp211) a call owned this press; its release is swallowed too */
 	uint64_t        since;          /* when it went down */
 	uint32_t        presses;
 } power = { .name = "power", .record = HAKIOS_BUTTON_LOCK },
@@ -403,6 +405,33 @@ button_look(struct button *b, bool pressed)
 	} else {
 		absolutetime_to_nanoseconds(now - b->since, &held);
 		hakios_tl("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
+	}
+	/* (k30 sysapp211) during a cellular call the volume keys belong to the call: its audio is the
+	 * kernel voice path (modem -> ADSP CVD -> TFA) and does not go through the media volume. Adjust
+	 * the voice session's volume step here and keep the key from iOS, or iOS would change the media
+	 * volume instead (the 210 log: iOS never set our HAL volume during a call). */
+	if (b->record == HAKIOS_BUTTON_VOLUME_UP || b->record == HAKIOS_BUTTON_VOLUME_DOWN) {
+		if (pressed && hakios_voice_is_active()) {
+			uint32_t step = hakios_voice_get_volume();
+			uint32_t want = step;
+			if (b->record == HAKIOS_BUTTON_VOLUME_UP) {
+				if (want < HAKIOS_VOICE_VOL_MAX) want++;
+			} else {
+				if (want > 0u) want--;
+			}
+			if (want != step) {
+				(void)hakios_voice_set_volume(want);
+				hakios_tl("buttons: %s -> call volume step %u\n", b->name, want);
+			} else {
+				hakios_voice_volume_poke();
+				hakios_tl("buttons: %s -> call volume step %u (limit)\n", b->name, want);
+			}
+			b->swallowed = true;
+		}
+		if (b->swallowed) {
+			if (!pressed) b->swallowed = false;
+			return;
+		}
 	}
 	hakios_touch_post(pressed ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, b->record, 0, 0);
 }
@@ -545,8 +574,10 @@ say_summary(void)
 static void
 buttons_thread(void *parameter, __unused wait_result_t result)
 {
-	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
+	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels, buttons_log = 0;
 	bool pon_known, pin_known;
+
+	PE_parse_boot_argn("buttons_log", &buttons_log, sizeof(buttons_log));
 
 	hakios_tl("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
 	    ARB_OBSERVER_PHYS);
@@ -645,7 +676,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		 * and the presses so far -- enough to tell "the reads work and nobody pressed
 		 * anything" from "a press was missed".
 		 */
-		if (tick == 10 || tick % (1000 / POLL_MS) == 0) {
+		if (tick == 10 || tick % ((buttons_log ? 1000 : 60000) / POLL_MS) == 0) {
 			say_summary();
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {

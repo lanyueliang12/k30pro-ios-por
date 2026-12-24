@@ -78,9 +78,10 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
  * bounds and the GUIDs of the partition besides (xnuloader/loader.c, BLOCK_WRITE_FIRST).
  */
 #define UFS_WRITE_FIRST    2042368ULL                  /* darwin's blocks of 4096 */
-#define UFS_DARWIN_FIRST   45398016ULL                 /* lmi: its first LBA on the unit, as the GPT has it */
-#define UFS_DARWIN_BLOCKS  16777211ULL
 #define UFS_VAR_FIRST      4194304ULL                  /* 16 GiB into darwin: past system.apfs & var_store */
+
+static uint64_t ufs_darwin_first;                      /* live darwin start_lba on unit 0 (4 KB blocks) */
+static uint64_t ufs_darwin_blocks;                     /* live darwin block count on unit 0 */
 #define UFS_MAX_DEVS       (BLOCK_MAX_PARTS + 1)
 
 struct loader_block_part {
@@ -467,7 +468,10 @@ static uint64_t
 ufs_part_bytes(uint32_t part)
 {
 	if (ufs_is_var_part(part)) {
-		return (UFS_DARWIN_BLOCKS - UFS_VAR_FIRST) * 4096ULL;
+		if (ufs_darwin_blocks <= UFS_VAR_FIRST) {
+			return 0;
+		}
+		return (ufs_darwin_blocks - UFS_VAR_FIRST) * 4096ULL;
 	}
 	return ufs_page->part[part].blocks * ufs_page->part[part].block_size;
 }
@@ -1709,13 +1713,23 @@ hakios_ufs_init(void)
 	check = 0;
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
+		uint64_t unit0_blocks = 0;
 
+		for (uint32_t j = 0; j < ufs_parts; j++) {
+			if ((ufs_page->part[j].flags & BLOCK_PART_UNIT) && ufs_page->part[j].unit == 0 &&
+			    ufs_page->part[j].block_size == 4096) {
+				unit0_blocks = ufs_page->part[j].blocks;
+				break;
+			}
+		}
 		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
 			    "line too, and a loader that knows about writes)\n");
 		}
 		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
 			const char *why = NULL;
+			uint64_t s_lba = ufs_page->part[i].start_lba;
+			uint64_t n_blk = ufs_page->part[i].blocks;
 
 			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
 				continue;
@@ -1729,23 +1743,27 @@ hakios_ufs_init(void)
 				 * has compared with the loader's reads; the device path this firmware gives
 				 * says no logical unit number at all, so part[].lun is 0xff for every unit */
 				why = "it is not on the first logical unit";
-			} else if (ufs_page->part[i].start_lba != UFS_DARWIN_FIRST) {
-				why = "it does not begin where it did";
-			} else if (ufs_page->part[i].blocks != UFS_DARWIN_BLOCKS) {
-				why = "it is not the size it was";
 			} else if (ufs_page->part[i].block_size != 4096) {
 				why = "its blocks are not 4096 bytes";
+			} else if (n_blk <= UFS_WRITE_FIRST) {
+				why = "it is too small to hold the iOS write window";
+			} else if (s_lba < 64ULL || s_lba > UINT64_MAX - n_blk ||
+			    (unit0_blocks != 0 && s_lba + n_blk > unit0_blocks)) {
+				why = "its LBA bounds are invalid for unit 0";
 			}
 			if (why != NULL) {
 				printf("ufs: darwin: no write will be asked for: %s\n", why);
 				continue;
 			}
 			ufs_write_part = (int)i;
+			ufs_darwin_first = s_lba;
+			ufs_darwin_blocks = n_blk;
 		}
 		if (ufs_write_part >= 0) {
-			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
-			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+			printf("ufs: /dev/rufs_darwin takes writes, LBA %llu..%llu, whole blocks from %llu on (%llu MB of it); "
+			    "everything else of the storage is read only\n", ufs_darwin_first,
+			    ufs_darwin_first + ufs_darwin_blocks - 1, UFS_WRITE_FIRST,
+			    (ufs_darwin_blocks - UFS_WRITE_FIRST) * 4096ULL >> 20);
 		} else {
 			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
 		}
@@ -1794,21 +1812,26 @@ hakios_ufs_init(void)
 				loader_return();
 			}
 			ufs_native_on = true;
-			if (ufs_write_part >= 0 && ufs_lun[ufs_write_part] == 0 && ufs_parts < UFS_MAX_DEVS) {
+			if (ufs_write_part >= 0 && ufs_lun[ufs_write_part] == 0 && ufs_parts < UFS_MAX_DEVS &&
+			    ufs_darwin_blocks > UFS_VAR_FIRST) {
 				int vp = (int)ufs_parts;
 				ufs_var_part = vp;
 				ufs_bsize[vp] = 4096;
 				ufs_lun[vp] = 0;
-				ufs_lun_offset[vp] = (UFS_DARWIN_FIRST + UFS_VAR_FIRST) * 4096ULL;
-				ufshc_set_write_window(0, UFS_DARWIN_FIRST + UFS_VAR_FIRST,
-				    UFS_DARWIN_FIRST + UFS_DARWIN_BLOCKS - 1);
+				ufs_lun_offset[vp] = (ufs_darwin_first + UFS_VAR_FIRST) * 4096ULL;
+				ufshc_set_write_window(0, ufs_darwin_first + UFS_VAR_FIRST,
+				    ufs_darwin_first + ufs_darwin_blocks - 1);
 				(void)devfs_make_node(makedev(ufs_bmajor, vp), DEVFS_BLOCK,
 				    UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
 				(void)devfs_make_node(makedev(ufs_cmajor, vp), DEVFS_CHAR,
 				    UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
-				printf("ufs: /dev/ufs_darwin_var armed RW: %llu MB at darwin LBA %llu..%llu (direct DMA)\n",
-				    (UFS_DARWIN_BLOCKS - UFS_VAR_FIRST) * 4096ULL >> 20,
-				    UFS_VAR_FIRST, UFS_DARWIN_BLOCKS - 1);
+				printf("ufs: /dev/ufs_darwin_var armed RW: %llu MB at darwin LBA %llu..%llu (phys %llu..%llu, direct DMA)\n",
+				    (ufs_darwin_blocks - UFS_VAR_FIRST) * 4096ULL >> 20,
+				    UFS_VAR_FIRST, ufs_darwin_blocks - 1,
+				    ufs_darwin_first + UFS_VAR_FIRST, ufs_darwin_first + ufs_darwin_blocks - 1);
+			} else if (ufs_write_part >= 0 && ufs_darwin_blocks <= UFS_VAR_FIRST) {
+				printf("ufs: darwin (%llu MB) <= UFS_VAR_FIRST (%llu MB): /dev/ufs_darwin_var disabled, falling back to ramfs\n",
+				    ufs_darwin_blocks * 4096ULL >> 20, UFS_VAR_FIRST * 4096ULL >> 20);
 			}
 			compare = 0;
 			if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
@@ -1863,4 +1886,21 @@ hakios_ufs_flush_on_return(void)
 	int err = ufshc_sync_cache(0);
 	printf("ufs: darwin_var flush on return: sync_cache=%d (%llu writes, %llu bytes, %llu errors)\n",
 	    err, ufs_writes, ufs_write_bytes, ufs_write_errors);
+}
+
+void hakios_ufs_dump_parts(void);
+void
+hakios_ufs_dump_parts(void)
+{
+	if (ufs_page == NULL) {
+		printf("vpu-p0: ufs_page is NULL\n");
+		return;
+	}
+	printf("vpu-p0: ufs_parts=%u\n", ufs_parts);
+	for (uint32_t i = 0; i < ufs_parts && i < BLOCK_MAX_PARTS; i++) {
+		printf("vpu-p0:   part[%u] name=%s bsize=%u blocks=%llu (%llu B)\n",
+		    i, ufs_page->part[i].name, ufs_page->part[i].block_size,
+		    (unsigned long long)ufs_page->part[i].blocks,
+		    (unsigned long long)ufs_page->part[i].blocks * ufs_page->part[i].block_size);
+	}
 }
