@@ -6,9 +6,11 @@
 
 ---
 
-## 更新日期：2026-12-24
+## 更新日期：2026-12-28
 
 相比 2026-12-01 初版，本次全面同步了 12 月全部已实机验证进展（含 **Metal/Turnip、QUPv3 SE13 + GPI1 硬件触控、基带/VoLTE/短信/蜂窝数据、TFA9874 硬件通话音量与 HUD、去来电号码与通话记录、多运营商适配、内置「工具箱」与实时功耗、麦克风 `hakios.mic.c`、AW8697 线性马达、PM8150L 手电筒、IRIS2 H.264 硬解、GPS/GNSS、温控闭环、USB 串口/MTP、`cp61b` 纯内存模式修复、刷机工具升级**）。
+
+2026-12-28 补充：**储存空间显示归因修复**（内核 `0xc0284a20 → ENOTSUP` + Preferences 中 `libredwood-tweaks` 的 App 记录过滤与可见性修复），并同步 Windows 一键刷机工具最新源码（32 项离线单元测试通过）。
 
 ---
 
@@ -70,7 +72,8 @@
 - **持久化与 `/var/jb` 无根越狱**：原生 UFS + 可写 HFS+ `/private/var`、13 项 APFS `'J'` ioctls、`ipainstall` 容器自愈、Procursus / Sileo / TrollStore。
 - **USB 串口与 MTP**：USB 串口 Console + MTP 双卷读写（`Files` + `Mobile Data`）。
 - **Loader `cp61b` 纯内存模式修复**：修复 `oem run 61` 跳过 `.xnup` `cmdline` 追加且缺少只读 `ufs=2 ufs_native=1` 的问题（不含 `ufs_write=1`，保持严格零写入），同步 I0 USB 交接、HUNG 恢复与 `usbserial`。
-- **Windows 刷机工具 `flasher/`**：支持 `usb_console` / `usb_mtp` 识别、USB 模式截屏修复（`fComposeBase`）、22 项单元测试。
+- **储存空间显示修复（2026-12-28）**：`STStorageDataManager -updateAppsWithPrevious:usageBundles:skipAppRecordBlock:` 的过滤 block 会在创建 `STStorageApp` 前跳过被 `ipainstall` 注册为 `System + 不可删` 的第三方 App；修复用始终返回 `NO` 的 block 保留全部 App 记录，并在 Preferences 中把非 `com.apple.*` 的第三方 App 覆盖为 `userVisible=YES` / `isSystemApp=NO` / `isUserApp=YES` / `isApple=NO`；内核 `0xc0284a20` 返回 `ENOTSUP` 以走真实 `getattrlistbulk` 统计。实机确认 26 个第三方 App（微信、QQ、B站、抖音、王者荣耀、DeepSeek 等）重新归入「App」分类并显示真实体积。
+- **Windows 刷机工具 `flasher/`**：支持 `usb_console` / `usb_mtp` 识别、USB 模式截屏修复（`fComposeBase`）、Store 凭证导入与最新工作流，32 项离线单元测试通过。
 
 ---
 
@@ -114,6 +117,7 @@
 | 文档 | 内容 |
 |---|---|
 | [`docs/ALL-CHANGES-20261224.md`](docs/ALL-CHANGES-20261224.md) | 2026-12-24 全部改动总汇 |
+| [`docs/storage-visibility-20261228.md`](docs/storage-visibility-20261228.md) | 2026-12-28 储存空间显示归因修复（App 记录过滤与可见性） |
 | [`docs/metal-turnip-adreno650.md`](docs/metal-turnip-adreno650.md) | Metal / Turnip 性能优化与 B 站黑屏修复 |
 | [`docs/touch-qupv3-gpi1.md`](docs/touch-qupv3-gpi1.md) | FT3518 QUPv3 SE13 + GPI1 硬件触控迁移 |
 | [`docs/baseband-call-volume-hud.md`](docs/baseband-call-volume-hud.md) | VoLTE 通话音量分析、TFA9874 方案与 HUD |

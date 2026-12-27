@@ -48,6 +48,14 @@ SEGMENT_BYTES = 2 * 1024 * 1024
 SECTOR = 4096
 PARTITION_NAME = "darwin"
 
+# Sizes the carve flow offers (GiB). Inside darwin the fixed layout uses
+# var_store < 12 GiB, the offline boot slot at 12..16 GiB and HFS+ /private/var
+# from 16 GiB on, so the smallest usable choice is 24 GiB (32/64 were the only
+# options before). The carve script itself accepts any whole GiB and refuses only
+# when too little would remain for Android (<8 GiB abort, <16 GiB warn).
+CARVE_SIZES_GIB = (24, 32, 48, 64, 96, 128, 192, 256)
+RECOMMENDED_CARVE_GIB = 64
+
 RESIZE_BIN = APP_DIR / "bin" / "f2fs-resize"
 CARVE_SCRIPT = APP_DIR / "tools" / "userdata-carve.py"
 GPT_WRITE_IMG = APP_DIR / "images" / "boot-lmi-gpt-write.img"
@@ -219,7 +227,7 @@ def collect_metadata(adb: str, serial: str, work: Path, log: LogCallback) -> Dic
         if rc != 0 or "records out" not in out:
             raise CarveError("读取 %s 失败（%s）：%s"
                              % (local.name, remote, out.strip()[:200]))
-        rc, out = _run(adb, serial, f"test -s {remote} && echo present")
+        rc, out = _run(adb, serial, f"'test -s {remote} && echo present'")
         if "present" not in out:
             raise CarveError("%s 没有生成，无法继续（手机可能不在 Android 或 /data 不可写）" % remote)
         _pull(adb, serial, remote, local)
@@ -418,8 +426,10 @@ def plan(size_gib: int, work: Path, log: LogCallback, python: str = "") -> Carve
     Deliberately does no cleaning: the second call relies on sb-after.bin being
     there, and that is the whole point of running it twice.
     """
-    if size_gib not in (32, 64):
-        raise CarveError("只支持 32 或 64 GiB，收到 %r" % size_gib)
+    if size_gib not in CARVE_SIZES_GIB:
+        raise CarveError(
+            "只支持 %s GiB，收到 %r" % (" / ".join(str(g) for g in CARVE_SIZES_GIB), size_gib)
+        )
     rc, out = _run_carve_script(work, size_gib)
     if rc != 0:
         raise CarveError("划区预检未通过：\n" + out.strip()[-800:])

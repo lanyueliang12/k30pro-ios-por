@@ -5,7 +5,7 @@ a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[('core', 'core'), ('ui', 'ui'), ('tools\\userdata-carve.py', 'tools')],
+    datas=[('core', 'core'), ('ui', 'ui'), ('bin\\apple-auth-store.exe', 'bin'), ('tools\\userdata-carve.py', 'tools')],
     hiddenimports=['uuid', 'serial.tools.list_ports'],
     hookspath=[],
     hooksconfig={},

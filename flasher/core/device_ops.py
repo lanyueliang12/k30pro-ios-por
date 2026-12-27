@@ -1221,8 +1221,10 @@ class FlasherWorkflows:
         def one_probe() -> bool:
             rc, out = _run_quick(
                 [str(adb), "-s", serial, "shell", "su", "-c",
-                 f"dd if=/dev/block/by-name/boot of={probe} bs=512 count=1 2>/dev/null; "
-                 f"wc -c < {probe} 2>/dev/null; rm -f {probe}"],
+                 # adb shell joins its arguments and the device's sh parses them
+                 # again, so the compound body must arrive as ONE quoted word.
+                 f"'dd if=/dev/block/by-name/boot of={probe} bs=512 count=1 2>/dev/null; "
+                 f"wc -c < {probe} 2>/dev/null; rm -f {probe}'"],
                 timeout=20.0,
             )
             for line in out.splitlines():
@@ -1346,7 +1348,14 @@ class FlasherWorkflows:
                                 # reads like dd failed. dd reports a missing
                                 # partition by itself, so the guard was not
                                 # buying anything.
-                                f"dd if={blk} of={remote_tmp} bs=4096 && chmod 644 {remote_tmp}",
+                                #
+                                # The whole body must be ONE quoted word: adb
+                                # shell joins its args and the device's sh
+                                # parses them again. Unquoted, `&& chmod` ran
+                                # as the unprivileged shell user on the
+                                # root-owned file and failed with EPERM --
+                                # reported as "备份分区 boot 失败".
+                                f"'dd if={blk} of={remote_tmp} bs=4096 && chmod 644 {remote_tmp}'",
                             ],
                             self.logger,
                             cancel_event,
@@ -1536,6 +1545,8 @@ class FlasherWorkflows:
 
         if progress_cb:
             progress_cb(95, "执行 oem run 61 启动纯内存 iOS...")
+        # 纯内存 /private/var 是空卷，开机的 RTC 会停在旧日期；先同步宿主时间再 boot。
+        self._sync_loader_time(fb_exe)
         stream_subprocess(
             [str(fb_exe), "-s", XNU_LOADER_SERIAL, "oem", "run", "61"],
             self.logger,
@@ -1543,6 +1554,9 @@ class FlasherWorkflows:
             timeout=30.0,
             tag="OEM-RUN-61",
         )
+        if progress_cb:
+            progress_cb(96, "等待 iOS 启动并自动记录开机日志...")
+        self.capture_boot_log(cancel_event)
         if progress_cb:
             progress_cb(100, "纯内存 iOS 已启动！")
         self.logger.log("OK", "纯内存 iOS 引导命令已发送！手机屏幕即将进入 iOS，拔掉电源或长按重启即可回到 Android。")
@@ -1616,6 +1630,9 @@ class FlasherWorkflows:
             timeout=30.0,
             tag="OEM-RUN-64",
         )
+        if progress_cb:
+            progress_cb(96, "等待 iOS 启动并自动记录开机日志...")
+        self.capture_boot_log(cancel_event)
         if progress_cb:
             progress_cb(100, "快速调试 iOS 已启动！")
         self.logger.log("OK", "快速调试引导成功！可在 [iOS 实时调试] 标签页抓取日志与屏幕截图。")
@@ -1797,6 +1814,7 @@ class FlasherWorkflows:
                 tag="OEM-RUN-OFFLINE",
             )
             self.logger.log("OK", "iOS 已启动。iPhone 屏幕上应出现苹果标志。")
+            self.capture_boot_log(cancel_event)
 
         if progress_cb:
             progress_cb(100, "储存长期刷全部完成！")
@@ -1869,6 +1887,7 @@ class FlasherWorkflows:
                 tag="OEM-RUN-OFFLINE",
             )
             self.logger.log("OK", "离线启动载荷已更新并启动 iOS（系统数据与已安装 App 保持不变）。")
+            self.capture_boot_log(cancel_event)
         else:
             self.logger.log("OK", "离线启动载荷已更新，系统数据与已安装 App 保持不变。")
         if progress_cb:
@@ -2192,6 +2211,106 @@ class FlasherWorkflows:
                 last = exc
                 time.sleep(0.5)
         raise CommandError(f"打开串口 {port} 失败：{last}（是否被其他串口工具占用？）")
+
+    def _wait_for_usb_serial_port(
+        self, cancel_event: Optional[threading.Event] = None, timeout: float = 180.0
+    ) -> str:
+        """Wait until the iOS USB serial console enumerates; return its COM port or ''."""
+        started = time.monotonic()
+        while time.monotonic() - started < timeout:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FlashCancelled("已取消")
+            ports = _probe_usb_ios_ports()
+            if ports:
+                return ports.get("mtp") or ports.get("console") or ""
+            time.sleep(2.0)
+        return ""
+
+    def capture_boot_log(
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        wait_seconds: float = 180.0,
+        duration_seconds: float = 120.0,
+    ) -> Optional[Path]:
+        """Auto-record the iOS boot log by streaming the USB serial console.
+
+        Waits for the iOS USB serial console to enumerate, then opens it AT ONCE
+        and keeps writing every byte the console streams for `duration_seconds`
+        (default 120 s) before closing it.  This is a live capture from the start
+        of the boot -- not "sleep, then ask the kernel for its ring", which would
+        miss whatever the ring had already dropped.  Never raises on a missing
+        port/driver: the boot itself has already happened; just log a WARN so the
+        operator knows to fetch it later from the "抓取日志（自动）" button.
+        """
+        self.logger.log(
+            "INFO",
+            f"自动记录开机日志：等待 iOS USB 串口出现（最长 {int(wait_seconds)} 秒）...",
+        )
+        port = self._wait_for_usb_serial_port(cancel_event, wait_seconds)
+        if not port:
+            self.logger.log(
+                "WARN",
+                "未等到 iOS 的 USB 串口（1209:0001/0003）：开机日志未自动记录；"
+                "启动完成后可在「iOS 抓屏抓日志」页手动点「抓取日志（自动）」。",
+            )
+            return None
+        stamp = datetime.now()
+        raw_path = LOGS_DIR / f"usb_serial_boot_{stamp:%Y%m%d_%H%M%S}.log"
+        self.logger.log(
+            "OK",
+            f"检测到 iOS USB 串口 {port}；开始实时抓取开机日志，持续 {int(duration_seconds)} 秒...",
+        )
+        try:
+            ser = self._open_usb_serial(port)
+        except FlashCancelled:
+            raise
+        except Exception as exc:
+            self.logger.log("WARN", f"自动记录开机日志未成功（打不开串口，不影响刷机）：{exc}")
+            return None
+        data = bytearray()
+        deadline = time.time() + duration_seconds
+        try:
+            with raw_path.open("wb") as fh:
+                while time.time() < deadline:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise FlashCancelled("已取消")
+                    try:
+                        chunk = ser.read(65536)
+                    except Exception as exc:
+                        self.logger.log("WARN", f"开机日志抓取中断（串口读取失败）：{exc}")
+                        break
+                    if chunk:
+                        data += chunk
+                        fh.write(chunk)
+                        fh.flush()
+                    else:
+                        time.sleep(0.02)
+        finally:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        text = data.decode("utf-8", "replace")
+        lines = text.splitlines()
+        timeline = LOGS_DIR / f"usb_serial_timeline_{stamp:%Y%m%d}.log"
+        fresh: List[str] = []
+        try:
+            previous: List[str] = []
+            if timeline.exists():
+                previous = timeline.read_text(encoding="utf-8", errors="replace").splitlines()
+            fresh = self._unseen_tail(previous, lines)
+            if fresh:
+                with timeline.open("a", encoding="utf-8") as fh:
+                    fh.write(f"===== {stamp:%H:%M:%S} (USB serial live boot {port}) =====\n")
+                    fh.write("\n".join(fresh) + "\n")
+        except OSError:
+            fresh = []
+        self.logger.log(
+            "OK",
+            f"开机日志已实时记录 {int(duration_seconds)} 秒：{len(lines)} 行 / {len(data)} 字节；"
+            f"文件 {raw_path.name}" + (f"；时间线 {timeline.name}" if fresh else ""),
+        )
+        return raw_path
 
     def usb_serial_fetch_log(self, cancel_event: Optional[threading.Event] = None) -> Path:
         """Pull the running kernel's log through its USB serial console (the `log` command)."""

@@ -290,7 +290,7 @@ def dump(adb: Path, serial: str, dest_dir: Path, label: str) -> Tuple[Path, Path
         return (q.stdout or "") + (q.stderr or "")
 
     def grab(bs: int, skip: int, count: int, remote: str, local: Path) -> None:
-        out = sh(f"dd if=/dev/block/sda of={remote} bs={bs} skip={skip} count={count} && chmod 644 {remote}")
+        out = sh(f"'dd if=/dev/block/sda of={remote} bs={bs} skip={skip} count={count} && chmod 644 {remote}'")
         if "records out" not in out:
             raise GptError(f"dd 失败（bs={bs} skip={skip}）：{out.strip()[:200]}")
         q = _hidden([str(adb), "-s", serial, "pull", remote, str(local)],
@@ -333,7 +333,7 @@ def sgdisk_present(adb: Path, serial: str) -> Optional[str]:
 
     q = _hidden(
         [str(adb), "-s", serial, "shell", "su", "-c",
-         "for d in /data/local/tmp/sgdisk /system/bin/sgdisk /sbin/sgdisk; do [ -x $d ] && echo $d && break; done"],
+         "'for d in /data/local/tmp/sgdisk /system/bin/sgdisk /sbin/sgdisk; do [ -x $d ] && echo $d && break; done'"],
         capture_output=True, text=True, timeout=20,
     )
     out = (q.stdout or "").strip()

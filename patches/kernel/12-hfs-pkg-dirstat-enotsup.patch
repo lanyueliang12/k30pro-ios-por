@@ -1,0 +1,33 @@
+From: K30 Pro (lmi) HakiOS storage visibility fix
+Subject: [PATCH] hakios_hfs: return ENOTSUP for _fpfs_pkg_dirstat (0xc0284a20)
+
+HFS+ does not maintain a recursive directory size. Returning success with
+total_size = 0 makes StorageData's STMSizeOfFileTree trust a zero-byte app
+container, so third-party apps are attributed to "System Data". Report the
+operation as unsupported so StorageData falls back to its getattrlistbulk
+size walk (and FileProvider treats it as an unsupported/demoted package).
+
+--- a/bsd/hakios_hfs/core/hfs_readwrite.c
++++ b/bsd/hakios_hfs/core/hfs_readwrite.c
+@@ -3106,10 +3106,18 @@
+ 		}
+ 		if (!said_dirstat) {
+ 			said_dirstat = 1;
+-			printf("hfs: 'J' dirstat/fpfs ioctls answered for FileProvider on HFS+\n");
++			printf("hfs: 'J' pkg_dirstat returns ENOTSUP; StorageData falls back to getattrlistbulk\n");
+ 		}
+-		bzero((char *)ap->a_data + 8, 32);
+-		return 0;
++		/*
++		 * HFS+ does not maintain a recursive directory size. Returning
++		 * success with total_size = 0 makes StorageData's
++		 * STMSizeOfFileTree trust a zero-byte app container, so every
++		 * third-party app disappears into "System Data".  Report the
++		 * unsupported op instead: StorageData then sizes the tree with
++		 * its getattrlistbulk walk, and FileProvider treats ENOTSUP as a
++		 * demoted/unsupported package rather than a fatal error.
++		 */
++		return ENOTSUP;
+ 	}
+ 
+ 	case 0xc0204a5f: { /* _IOWR('J', 95, 32B) */

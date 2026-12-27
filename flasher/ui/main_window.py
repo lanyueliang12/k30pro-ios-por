@@ -23,12 +23,19 @@ from core.device_ops import (
     probe_devices,
 )
 from core.lan_server import LanFileServer, get_local_ipv4_addresses
+from core.carve import CARVE_SIZES_GIB, RECOMMENDED_CARVE_GIB
+from core.store_ctx import (
+    convert_ctx_json_to_plist,
+    login_and_generate_store_ctx,
+    write_store_creds_plist,
+)
 from core.tool_paths import (
     BACKUPS_DIR,
     DEFAULT_ASSET_SPECS,
     LOGS_DIR,
     PathManager,
     format_size,
+    resolve_apple_auth_store_exe,
 )
 
 try:
@@ -423,9 +430,12 @@ class FlasherMainWindow:
             text="iOS 独立空间：",
             bg=COLORS["card"], fg=COLORS["fg"], font=("Microsoft YaHei UI", 9),
         ).pack(side=tk.LEFT)
-        for gib, note in ((64, "64 GB（推荐）"), (32, "32 GB（省空间）")):
+        size_choices = tk.Frame(size_row, bg=COLORS["card"])
+        size_choices.pack(side=tk.LEFT, padx=(6, 0))
+        for idx, gib in enumerate(CARVE_SIZES_GIB):
+            note = f"{gib} GB" + ("（推荐）" if gib == RECOMMENDED_CARVE_GIB else "")
             tk.Radiobutton(
-                size_row,
+                size_choices,
                 text=note,
                 variable=self.var_carve_size,
                 value=gib,
@@ -435,7 +445,7 @@ class FlasherMainWindow:
                 activebackground=COLORS["card"],
                 activeforeground=COLORS["fg"],
                 font=("Microsoft YaHei UI", 9),
-            ).pack(side=tk.LEFT, padx=(8, 0))
+            ).grid(row=idx // 4, column=idx % 4, sticky="w", padx=(8, 0), pady=1)
         tk.Label(
             size_row,
             text="（手机已有独立分区时此项不生效）",
@@ -791,6 +801,8 @@ class FlasherMainWindow:
             ("记录镜像指纹", self._on_build_manifest),
             ("校验镜像指纹", self._on_verify_images),
             ("打包诊断包", self._on_diagnostic),
+            ("登录 Apple ID", self._on_apple_id_login),
+            ("导入 ctx.json", self._on_import_store_ctx),
         ):
             self._make_btn(r2, text, cmd, bg=COLORS["slate_btn"], lock_during_flash=True, font_size=9
                            ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 5))
@@ -842,6 +854,7 @@ class FlasherMainWindow:
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6, ipady=4)
         self._make_btn(r1, "浏览目录", self._on_choose_lan_dir, bg=COLORS["slate_btn"], font_size=9).pack(side=tk.LEFT, padx=3)
         self._make_btn(r1, "添加文件 (.ipa/.deb)", self._on_add_files_to_lan, bg=COLORS["slate_btn"], font_size=9).pack(side=tk.LEFT, padx=3)
+        self._make_btn(r1, "登录 Apple ID 生成凭证", self._on_apple_id_login, bg=COLORS["blue"], font_size=9).pack(side=tk.LEFT, padx=3)
         self._make_btn(r1, "打开目录", lambda: self._open_folder(Path(self.lan_dir_var.get())), bg=COLORS["slate_btn"], font_size=9).pack(side=tk.LEFT)
 
         # Row 2: NIC IP, Port, Upload toggle, Start/Stop
@@ -1073,6 +1086,20 @@ class FlasherMainWindow:
             elif kind == "lan_stopped":
                 self.lan_toggle_btn.configure(text="启动局域网服务", bg=COLORS["emerald"], state=tk.NORMAL)
                 self._update_lan_url_display()
+            elif kind == "ask_2fa":
+                prompt_text, box, evt = payload  # type: ignore[misc]
+                try:
+                    code = simpledialog.askstring(
+                        "Apple ID 双重认证",
+                        str(prompt_text),
+                        parent=self.root,
+                    )
+                    box["code"] = code
+                finally:
+                    evt.set()
+            elif kind == "apple_login_done":
+                ok_login, detail = payload  # type: ignore[misc]
+                self._on_apple_id_login_finished(bool(ok_login), detail)
         self.root.after(80, self._drain_ui_queue)
 
     def _append_log_line(self, level: str, msg: str) -> None:
@@ -1404,11 +1431,11 @@ class FlasherMainWindow:
     def _fit_carve_size(self, wanted: int) -> int:
         """Shrink the requested size when the phone cannot spare it.
 
-        A 128 GB phone has about 110 GiB of /data, so the default 64 GB carve
-        would leave around 46 GiB -- workable, but people with a full phone or a
-        previously shrunk /data can end up with almost nothing. Rather than fail
+        The offered sizes are CARVE_SIZES_GIB (24..256 GiB). A phone's /data may
+        be too full for the chosen size (f2fs online shrink can only go as low as
+        the data already stored, plus about 2 GiB of headroom). Rather than fail
         on the device with a partition-table error, look at how much room there
-        really is and drop to 32 GB when 64 does not leave a usable Android.
+        really is and step down to the largest offered size that fits.
         """
         from core import carve as carve_mod
 
@@ -1442,17 +1469,19 @@ class FlasherMainWindow:
         if fits(wanted):
             left = total_gib - wanted - used_gib
             if left < 8:
+                smaller = [g for g in CARVE_SIZES_GIB if g < wanted]
+                hint = f"（如 {smaller[-1]} GB）" if smaller else ""
                 self.logger.log(
                     "WARN",
                     f"划 {wanted} GB 后安卓只剩 {left:.0f} GiB 余量，偏紧张；"
-                    f"想稳妥请在界面上改选 32 GB。",
+                    f"想稳妥请在界面上改选更小的容量{hint}。",
                 )
             return wanted
 
-        # Only 32 and 64 are offered, so stepping down means going to 32. A 512G
-        # phone has room for 64; a small or full one may not.
-        fallback = 32
-        if fallback < wanted and fits(fallback):
+        # Step down to the largest offered size that still fits.
+        options = [g for g in CARVE_SIZES_GIB if g < wanted and fits(g)]
+        if options:
+            fallback = max(options)
             self.logger.log(
                 "WARN",
                 f"这台手机 /data 有 {total_gib:.0f} GiB、已用 {used_gib:.0f} GiB，"
@@ -1460,9 +1489,10 @@ class FlasherMainWindow:
             )
             return fallback
 
+        smallest = min(CARVE_SIZES_GIB)
         raise RuntimeError(
             f"空间不够：/data 共 {total_gib:.0f} GiB，已用 {used_gib:.0f} GiB。\n"
-            f"即使只划 32 GB，剩下的 {total_gib - 32:.0f} GiB 也装不下现有数据。\n"
+            f"即使只划 {smallest} GB，剩下的 {total_gib - smallest:.0f} GiB 也装不下现有数据。\n"
             "请先清理手机存储（删掉不用的照片/视频/应用）再试。"
         )
 
@@ -1826,6 +1856,230 @@ class FlasherMainWindow:
         self._run_bg_task("停止并重启回 Android（自动）", lambda: self.workflows.ios_stop_or_reboot(True, self._cancel_event))
 
     # --- Helpers ---
+
+    def _on_apple_id_login(self) -> None:
+        exe = resolve_apple_auth_store_exe()
+        if exe is None:
+            messagebox.showerror(
+                "缺少 apple-auth-store.exe",
+                "未找到内置的 apple-auth-store.exe。\n"
+                "请确认完整安装包内包含 bin\\apple-auth-store.exe，或先通过「导入 ctx.json」生成凭证。",
+            )
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("登录 Apple ID 生成 App Store 凭证")
+        dlg.configure(bg=COLORS["bg"])
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frame = tk.Frame(dlg, bg=COLORS["card"], padx=18, pady=14, highlightthickness=1, highlightbackground=COLORS["border"])
+        frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+
+        tk.Label(
+            frame,
+            text="直连 Apple 服务器生成 cfg_store_ctx.plist",
+            bg=COLORS["card"],
+            fg="#38bdf8",
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        tk.Label(
+            frame,
+            text="• 凭据仅在内存与短时临时目录中使用，完成后立即覆写清理，不会写入刷机镜像。\n"
+                 "• 生成后将直接放进「局域网传文件」目录，供手机 Safari 一键下载保存。",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            justify=tk.LEFT,
+            font=("Microsoft YaHei UI", 8),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        v_email = tk.StringVar()
+        v_pass = tk.StringVar()
+        v_country = tk.StringVar(value="cn")
+        v_proxy = tk.StringVar(value=os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "")
+        v_save_creds = tk.BooleanVar(value=False)
+
+        def add_row(r: int, label: str, var: tk.StringVar, show: str = "") -> tk.Entry:
+            tk.Label(frame, text=label, bg=COLORS["card"], fg=COLORS["fg"], font=("Microsoft YaHei UI", 9)).grid(
+                row=r, column=0, sticky="w", pady=4, padx=(0, 10)
+            )
+            ent = tk.Entry(
+                frame,
+                textvariable=var,
+                show=show,
+                width=36,
+                bg=COLORS["well"],
+                fg=COLORS["fg"],
+                insertbackground="#fff",
+                relief=tk.FLAT,
+                font=("Consolas", 10),
+            )
+            ent.grid(row=r, column=1, sticky="ew", pady=4, ipady=4)
+            return ent
+
+        email_ent = add_row(2, "Apple ID 邮箱：", v_email)
+        add_row(3, "Apple ID 密码：", v_pass, show="*")
+
+        tk.Label(frame, text="Store 地区：", bg=COLORS["card"], fg=COLORS["fg"], font=("Microsoft YaHei UI", 9)).grid(
+            row=4, column=0, sticky="w", pady=4, padx=(0, 10)
+        )
+        country_cb = ttk.Combobox(frame, textvariable=v_country, values=("cn", "us", "hk", "tw", "jp", "sg"), width=33)
+        country_cb.grid(row=4, column=1, sticky="ew", pady=4)
+
+        add_row(5, "HTTP 代理 (可选)：", v_proxy)
+        tk.Label(
+            frame,
+            text="代理留空则直连；如网络不通可填 http://127.0.0.1:7890",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 8),
+        ).grid(row=6, column=1, sticky="w", pady=(0, 4))
+
+        tk.Checkbutton(
+            frame,
+            text="同时导出 store_creds.plist 到共享目录（手机端过期自动续期用，含明文密码请妥善保管）",
+            variable=v_save_creds,
+            bg=COLORS["card"],
+            fg=COLORS["fg"],
+            selectcolor=COLORS["well"],
+            activebackground=COLORS["card"],
+            activeforeground=COLORS["fg"],
+            font=("Microsoft YaHei UI", 8),
+            wraplength=330,
+            justify=tk.LEFT,
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 6))
+
+        btn_row = tk.Frame(frame, bg=COLORS["card"])
+        btn_row.grid(row=8, column=0, columnspan=2, sticky="e", pady=(6, 0))
+
+        def start_login() -> None:
+            email = v_email.get().strip()
+            password = v_pass.get()
+            country = v_country.get().strip() or "cn"
+            proxy = v_proxy.get().strip()
+            save_creds = v_save_creds.get()
+            if not email or "@" not in email:
+                messagebox.showwarning("提示", "请输入正确的 Apple ID 邮箱。", parent=dlg)
+                return
+            if not password:
+                messagebox.showwarning("提示", "请输入 Apple ID 密码。", parent=dlg)
+                return
+            dlg.destroy()
+
+            lan_dir = Path(self.lan_dir_var.get().strip() or str(self.paths.lan_dir))
+            dst = lan_dir / "cfg_store_ctx.plist"
+            creds_dst = lan_dir / "store_creds.plist"
+            state_root = BACKUPS_DIR / "apple_auth_state"
+
+            self.logger.log("INFO", f"开始生成 {country.upper()} 区 Store 凭证 (输出：{dst})")
+            self.progress_var.set(20)
+            self.progress_text_var.set("正在连接 Apple 服务器登录（若触发双重认证将弹窗提示）…")
+
+            def code_provider(prompt_text: str) -> Optional[str]:
+                box: Dict[str, Optional[str]] = {"code": None}
+                evt = threading.Event()
+                self._ui_queue.put(("ask_2fa", (prompt_text, box, evt)))
+                evt.wait()
+                return box.get("code")
+
+            def worker() -> None:
+                try:
+                    summary = login_and_generate_store_ctx(
+                        exe_path=exe,
+                        email=email,
+                        password=password,
+                        country=country,
+                        dst_plist=dst,
+                        code_provider=code_provider,
+                        state_root=state_root,
+                        proxy=proxy,
+                        log_cb=lambda msg: self.logger.log("INFO", msg),
+                    )
+                    if save_creds:
+                        cinfo = write_store_creds_plist(email, password, country, creds_dst)
+                        summary["creds_output"] = cinfo["output"]
+                    self._ui_queue.put(("apple_login_done", (True, summary)))
+                except Exception as exc:
+                    self._ui_queue.put(("apple_login_done", (False, str(exc))))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        self._make_btn(btn_row, "取消", dlg.destroy, bg=COLORS["slate_btn"], font_size=9).pack(side=tk.LEFT, padx=(0, 8))
+        self._make_btn(btn_row, "登录并生成凭证", start_login, bg=COLORS["emerald"], font_size=9).pack(side=tk.LEFT)
+        dlg.bind("<Return>", lambda _e: start_login())
+        email_ent.focus_set()
+
+    def _on_apple_id_login_finished(self, ok: bool, payload: object) -> None:
+        if not ok:
+            self.progress_var.set(0)
+            self.progress_text_var.set("Apple ID 登录失败")
+            self.logger.log("ERR", f"Apple ID 生成凭证失败：{payload}")
+            messagebox.showerror("生成 Store 凭证失败", str(payload))
+            return
+
+        summary = payload  # type: ignore[assignment]
+        self.progress_var.set(100)
+        self.progress_text_var.set("已生成 cfg_store_ctx.plist")
+        self.refresh_lan_file_list()
+        self.logger.log(
+            "OK",
+            f"已生成 cfg_store_ctx.plist (dsid={summary['dsid']}, guid={summary['guid']}, "
+            f"cookies={summary['cookie_count']}) -> {summary['output']}",
+        )
+        if not self.lan_server.is_running:
+            if messagebox.askyesno(
+                "凭证已生成",
+                f"已生成：{summary['output']}\n"
+                f"DSID：{summary['dsid']} | 地区：{summary['storefront']}\n\n"
+                "是否立即启动「局域网传文件」服务，方便手机 Safari 下载？",
+            ):
+                self._on_toggle_lan_server()
+                return
+        messagebox.showinfo(
+            "已生成 cfg_store_ctx.plist",
+            f"输出文件：{summary['output']}\n"
+            f"DSID：{summary['dsid']} | GUID：{summary['guid']} | Cookies：{summary['cookie_count']} 项\n\n"
+            "请切到「局域网传文件」页用手机 Safari 下载保存（放到「文件」-> 下载 或 /private/var/mobile/Media/Downloads/cfg_store_ctx.plist），\n"
+            "或通过 USB MTP 拖入手机存储即可在 App Store 直接免费获取与下载。",
+        )
+
+    def _on_import_store_ctx(self) -> None:
+        src = filedialog.askopenfilename(
+            title="选择 apple-auth-store ios-context 导出的 ctx.json",
+            filetypes=[("Store 上下文 JSON", "*.json"), ("所有文件", "*.*")],
+        )
+        if not src:
+            return
+        lan_dir = Path(self.lan_dir_var.get().strip() or str(self.paths.lan_dir))
+        dst = lan_dir / "cfg_store_ctx.plist"
+        try:
+            summary = convert_ctx_json_to_plist(Path(src), dst)
+        except ValueError as exc:
+            messagebox.showerror("导入失败", str(exc))
+            self.logger.log("ERR", f"Store 凭证导入失败：{exc}")
+            return
+
+        self.refresh_lan_file_list()
+        self.logger.log(
+            "OK",
+            f"已生成 cfg_store_ctx.plist (dsid={summary['dsid']}, guid={summary['guid']}, "
+            f"cookies={summary['cookie_count']}) -> {dst}",
+        )
+        messagebox.showinfo(
+            "已生成 cfg_store_ctx.plist",
+            f"输出文件：{dst}\n"
+            f"DSID：{summary['dsid']} | GUID：{summary['guid']} | Cookies：{summary['cookie_count']} 项\n\n"
+            "使用方法（零泄密，无需重刷镜像）：\n"
+            "1. 启动上方「局域网传文件」服务；\n"
+            "2. 在手机 iOS 上用 Safari 下载 cfg_store_ctx.plist（会保存到「文件」/ Downloads），\n"
+            "   或通过 USB MTP / Filza 放到以下任一位置：\n"
+            "   • /private/var/mobile/Media/Downloads/cfg_store_ctx.plist\n"
+            "   • /private/var/mobile/Media/cfg_store_ctx.plist\n"
+            "   • /private/var/hakios_sapd/cfg_store_ctx.plist\n"
+            "3. 之后在 App Store 中即可直接免费获取（STDQ）和重下已购应用（STDRDL）。",
+        )
 
     def _on_clear_log(self) -> None:
         self.log_text.configure(state=tk.NORMAL)

@@ -558,7 +558,7 @@ class TestDeviceOpsAndWorkflows(unittest.TestCase):
 
             with mock.patch("core.device_ops.stream_subprocess", side_effect=fake_stream), mock.patch.object(
                 wf, "_enter_xnuloader", return_value="xnuloader"
-            ):
+            ), mock.patch.object(wf, "capture_boot_log", return_value=None):
                 wf.run_ram_pure()
 
             # Verify zero flash writes and exact cp61 pure-RAM order
@@ -584,7 +584,7 @@ class TestDeviceOpsAndWorkflows(unittest.TestCase):
             recorded_cmds.clear()
             with mock.patch("core.device_ops.stream_subprocess", side_effect=fake_stream), mock.patch.object(
                 wf, "_enter_xnuloader", return_value="xnuloader"
-            ):
+            ), mock.patch.object(wf, "capture_boot_log", return_value=None):
                 wf.run_persist_update_boot_only()
 
             flat_u = [" ".join(c) for c in recorded_cmds]
@@ -690,6 +690,11 @@ class TestGuiSmoke(unittest.TestCase):
 
 
 class TestRecoveryVersionSelection(unittest.TestCase):
+    @unittest.skipUnless(
+        (ROOT / "images" / "twrp-lmi.img").is_file()
+        and (ROOT / "images" / "twrp-lmi-a17-fbev2.img").is_file(),
+        "image binaries are not carried by the source repository",
+    )
     def test_find_temp_recovery_by_android_version(self) -> None:
         from core import carve
 
@@ -849,6 +854,213 @@ class TestRecoveryVersionSelection(unittest.TestCase):
                 res = carve.grow_data("fb", "adb", "SER", Path("rec.img"), lambda l, m: logged.append((l, m)))
         self.assertFalse(res)
         self.assertTrue(any(l == "WARN" and "异常退出码" in m for l, m in logged))
+
+
+class TestStoreContextAndManifest(unittest.TestCase):
+    """Store context conversion and manifest validation for merged images."""
+
+    def test_convert_ctx_json_to_binary_plist(self) -> None:
+        import plistlib
+        from core.store_ctx import convert_ctx_json_to_plist
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "ctx.json"
+            dst = Path(tmp) / "cfg_store_ctx.plist"
+            src.write_text(
+                json.dumps(
+                    {
+                        "dsid": 123456789,
+                        "guid": "0CAD2327068E",
+                        "passwordToken": "SYNTHETIC_TOKEN_PLACEHOLDER",
+                        "storefront": "143465-2,34",
+                        "purchaseUrl": "https://p35-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct",
+                        "storeCookies": {"mz_at0_fr": "SYNTHETIC_COOKIE", "X-Dsid": "123456789"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            summary = convert_ctx_json_to_plist(src, dst)
+            self.assertEqual(summary["dsid"], "123456789")
+            self.assertEqual(summary["cookie_count"], 2)
+            loaded = plistlib.loads(dst.read_bytes())
+            self.assertEqual(loaded["guid"], "0CAD2327068E")
+            self.assertEqual(loaded["storeCookies"]["mz_at0_fr"], "SYNTHETIC_COOKIE")
+
+    def test_convert_ctx_rejects_missing_mz_at0_fr(self) -> None:
+        from core.store_ctx import convert_ctx_json_to_plist
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "ctx.json"
+            src.write_text(
+                json.dumps(
+                    {
+                        "dsid": "1",
+                        "guid": "0CAD2327068E",
+                        "passwordToken": "T",
+                        "storefront": "143465-2,34",
+                        "purchaseUrl": "https://p35-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct",
+                        "storeCookies": {"X-Dsid": "1"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                convert_ctx_json_to_plist(src, Path(tmp) / "out.plist")
+
+    def test_manifest_matches_cam_and_kernel_images(self) -> None:
+        from core.image_manifest import failures, verify_images
+
+        pm = PathManager()
+        res = verify_images(pm, keys=["boot_cam", "boot_offline", "cam_apfs", "kernel_xnup"])
+        self.assertEqual(failures(res), [])
+
+    def test_login_and_generate_store_ctx_with_2fa(self) -> None:
+        import io
+        import plistlib
+        import subprocess
+        from core.store_ctx import login_and_generate_store_ctx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_exe = root / "apple-auth-store.exe"
+            fake_exe.write_bytes(b"MZ")
+            dst_plist = root / "cfg_store_ctx.plist"
+            state_root = root / "state"
+            written_stdin = bytearray()
+
+            class FakeStdin:
+                def write(self, data: bytes) -> int:
+                    written_stdin.extend(data)
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+            class FakeProc:
+                def __init__(self, cmd, **kwargs):
+                    self.cmd = cmd
+                    self.stdin = FakeStdin()
+                    self.stdout = io.BytesIO(b"Starting...\nVerification code: ")
+                    self.returncode = 0
+                    # Simulate session.plist written by configurator-login
+                    Path(cmd[4]).write_bytes(b"bplist00_stub")
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+            def fake_run(cmd, **kwargs):
+                self.assertEqual(cmd[1], "ios-context")
+                Path(cmd[4]).write_text(
+                    json.dumps(
+                        {
+                            "dsid": "999888777",
+                            "guid": "0CAD2327068E",
+                            "passwordToken": "SYNTHETIC_TOK",
+                            "storefront": "143465-19,29",
+                            "purchaseUrl": "https://p35-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct",
+                            "storeCookies": {"mz_at0_fr": "SYNTHETIC_FR"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            prompts = []
+            with mock.patch("core.store_ctx.subprocess.run", side_effect=fake_run):
+                summary = login_and_generate_store_ctx(
+                    exe_path=fake_exe,
+                    email="test@example.com",
+                    password="SYNTHETIC_PASSWORD",
+                    country="cn",
+                    dst_plist=dst_plist,
+                    code_provider=lambda p: prompts.append(p) or "654321",
+                    state_root=state_root,
+                    popen_factory=FakeProc,
+                )
+
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(bytes(written_stdin), b"654321\n")
+            self.assertEqual(summary["dsid"], "999888777")
+            loaded = plistlib.loads(dst_plist.read_bytes())
+            self.assertEqual(loaded["storeCookies"]["mz_at0_fr"], "SYNTHETIC_FR")
+            # Temporary creds / session / ctx files must be cleaned up.
+            self.assertFalse(list(root.glob("lmi_store_login_*")))
+
+    def test_resolve_apple_auth_store_exe_prefers_local_bin(self) -> None:
+        from core import tool_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            bin_dir = app_dir / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            fake_exe = bin_dir / "apple-auth-store.exe"
+            fake_exe.write_bytes(b"MZ")
+            with mock.patch.object(tool_paths, "APP_DIR", app_dir):
+                resolved = tool_paths.resolve_apple_auth_store_exe()
+            self.assertEqual(resolved, fake_exe)
+
+    def test_write_store_creds_plist(self) -> None:
+        import plistlib
+        from core.store_ctx import write_store_creds_plist
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "store_creds.plist"
+            info = write_store_creds_plist("user@example.com", "SYNTHETIC_PASS", "CN", dst)
+            self.assertEqual(info["country"], "cn")
+            loaded = plistlib.loads(dst.read_bytes())
+            self.assertEqual(loaded["email"], "user@example.com")
+            self.assertEqual(loaded["password"], "SYNTHETIC_PASS")
+            self.assertEqual(loaded["country"], "cn")
+
+
+class TestCarveSizesAndBootLog(unittest.TestCase):
+    def test_carve_size_choices(self) -> None:
+        from core import carve
+
+        self.assertEqual(carve.CARVE_SIZES_GIB, (24, 32, 48, 64, 96, 128, 192, 256))
+        self.assertIn(carve.RECOMMENDED_CARVE_GIB, carve.CARVE_SIZES_GIB)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(carve.CarveError):
+                carve.plan(16, Path(tmp), lambda *a, **k: None)
+
+    def test_capture_boot_log_streams_from_port_open(self) -> None:
+        """After a boot it opens the serial port at once, streams for the duration, then stops."""
+        from core import device_ops
+
+        class _FakeSer:
+            def __init__(self):
+                self.chunks = [b"boot line 1\r\n", b"boot line 2\r\n"]
+                self.closed = False
+
+            def read(self, n):
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = SessionLogger(log_dir=Path(tmp) / "logs")
+            wf = FlasherWorkflows(device_ops.PathManager(), logger)
+            fake = _FakeSer()
+            opened = []
+
+            def fake_open(port):
+                opened.append(port)
+                return fake
+
+            with mock.patch.object(wf, "_wait_for_usb_serial_port", return_value="COM10"), \
+                 mock.patch.object(wf, "_open_usb_serial", side_effect=fake_open), \
+                 mock.patch.object(device_ops, "LOGS_DIR", Path(tmp)):
+                out = wf.capture_boot_log(duration_seconds=0.3)
+            self.assertEqual(opened, ["COM10"])
+            self.assertTrue(fake.closed)
+            self.assertIsNotNone(out)
+            blob = out.read_text(encoding="utf-8")
+            self.assertIn("boot line 1", blob)
+            self.assertIn("boot line 2", blob)
 
 
 if __name__ == "__main__":

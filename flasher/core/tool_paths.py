@@ -351,3 +351,22 @@ class PathManager:
                     f"{item.spec.label} 文件异常（{format_size(item.size_bytes)}，预期至少 {format_size(item.spec.min_bytes)}）"
                 )
         return len(errors) == 0, errors, resolved
+
+
+def resolve_apple_auth_store_exe() -> Optional[Path]:
+    """Locate bundled or local ``apple-auth-store.exe`` (PyInstaller _MEIPASS, bin/, or PATH)."""
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "bin" / "apple-auth-store.exe")
+    candidates.append(APP_DIR / "bin" / "apple-auth-store.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    for name in ("apple-auth-store.exe", "apple-auth-store"):
+        found = shutil.which(name)
+        if found:
+            p = Path(found)
+            if p.is_file():
+                return p
+    return None

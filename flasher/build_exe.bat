@@ -15,6 +15,7 @@ echo [1/2] 正在使用 PyInstaller 打包独立 EXE...
     --hidden-import serial.tools.list_ports ^
     --add-data "core;core" ^
     --add-data "ui;ui" ^
+    --add-data "bin\apple-auth-store.exe;bin" ^
     --add-data "tools\userdata-carve.py;tools" ^
     app.py
 

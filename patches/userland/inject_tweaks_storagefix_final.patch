@@ -1,0 +1,285 @@
+--- a/userland/src/inject_tweaks.c
++++ b/userland/src/inject_tweaks.c
+@@ -410,9 +410,282 @@
+ 	return sp;
+ }
+ 
++static bool (*orig_app_user_visible)(id self, SEL _cmd);
++static bool (*orig_app_is_system_app)(id self, SEL _cmd);
++static bool (*orig_app_is_user_app)(id self, SEL _cmd);
++static bool (*orig_app_is_apple)(id self, SEL _cmd);
++static bool app_vis_hooks_installed;
++static char seen_vis_bids[64][128];
++static unsigned seen_vis_count;
++
++static bool
++copy_cf_string(id obj, char *buf, size_t sz)
++{
++	if (obj == nil || buf == NULL || sz == 0) {
++		return false;
++	}
++	if (CFGetTypeID((CFTypeRef)obj) != CFStringGetTypeID()) {
++		return false;
++	}
++	return CFStringGetCString((CFStringRef)obj, buf, (CFIndex)sz, kCFStringEncodingUTF8);
++}
++
++static bool
++is_container_third_party_app(id self, char *out_bid, size_t bid_sz, char *out_path, size_t path_sz)
++{
++	if (self == nil) {
++		return false;
++	}
++	SEL s_rec = sel_registerName("appRecord");
++	SEL s_url = sel_registerName("URL");
++	SEL s_burl = sel_registerName("bundleURL");
++	SEL s_path = sel_registerName("path");
++	SEL s_bid = sel_registerName("bundleIdentifier");
++	SEL s_resp = sel_registerName("respondsToSelector:");
++	SEL s_apath = sel_registerName("appPath");
++
++	typedef bool (*resp_fn)(id, SEL, SEL);
++	typedef id (*id_fn)(id, SEL);
++
++	id rec = nil;
++	if (((resp_fn)objc_msgSend)(self, s_resp, s_rec)) {
++		rec = ((id_fn)objc_msgSend)(self, s_rec);
++	}
++
++	/* The bundle identifier is the reliable discriminator when URL access is unavailable. */
++	id ns_bid = nil;
++	if (((resp_fn)objc_msgSend)(self, s_resp, s_bid)) {
++		ns_bid = ((id_fn)objc_msgSend)(self, s_bid);
++	}
++	if (ns_bid == nil && rec != nil && ((resp_fn)objc_msgSend)(rec, s_resp, s_bid)) {
++		ns_bid = ((id_fn)objc_msgSend)(rec, s_bid);
++	}
++	char bid_buf[160] = { 0 };
++	(void)copy_cf_string(ns_bid, bid_buf, sizeof(bid_buf));
++	if (out_bid != NULL && bid_sz > 0) {
++		out_bid[0] = '\0';
++		strncpy(out_bid, bid_buf, bid_sz - 1);
++		out_bid[bid_sz - 1] = '\0';
++	}
++
++	/* STStorageApp knows its own .app path; fall back to the LS record URL. */
++	id ns_path = nil;
++	if (((resp_fn)objc_msgSend)(self, s_resp, s_apath)) {
++		ns_path = ((id_fn)objc_msgSend)(self, s_apath);
++	}
++	if (ns_path == nil) {
++		id url = nil;
++		if (rec != nil) {
++			if (((resp_fn)objc_msgSend)(rec, s_resp, s_burl)) {
++				url = ((id_fn)objc_msgSend)(rec, s_burl);
++			}
++			if (url == nil && ((resp_fn)objc_msgSend)(rec, s_resp, s_url)) {
++				url = ((id_fn)objc_msgSend)(rec, s_url);
++			}
++		}
++		if (url == nil) {
++			if (((resp_fn)objc_msgSend)(self, s_resp, s_burl)) {
++				url = ((id_fn)objc_msgSend)(self, s_burl);
++			}
++			if (url == nil && ((resp_fn)objc_msgSend)(self, s_resp, s_url)) {
++				url = ((id_fn)objc_msgSend)(self, s_url);
++			}
++		}
++		if (url != nil && ((resp_fn)objc_msgSend)(url, s_resp, s_path)) {
++			ns_path = ((id_fn)objc_msgSend)(url, s_path);
++		}
++	}
++	char path_buf[512] = { 0 };
++	bool got_path = copy_cf_string(ns_path, path_buf, sizeof(path_buf));
++	if (!got_path && ns_path != nil && ((resp_fn)objc_msgSend)(ns_path, s_resp, s_path)) {
++		id p = ((id_fn)objc_msgSend)(ns_path, s_path);
++		got_path = copy_cf_string(p, path_buf, sizeof(path_buf));
++	}
++	if (out_path != NULL && path_sz > 0) {
++		out_path[0] = '\0';
++		if (got_path) {
++			strncpy(out_path, path_buf, path_sz - 1);
++			out_path[path_sz - 1] = '\0';
++		}
++	}
++	if (got_path &&
++	    (strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++	     strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0)) {
++		return true;
++	}
++	/* Apple bundles are com.apple.*; anything else is a user-installed app. */
++	if (bid_buf[0] != '\0' && strncmp(bid_buf, "com.apple.", 10) != 0) {
++		return true;
++	}
++	return false;
++}
++
++static void
++log_visible_override(id self, const char *bid, const char *path)
++{
++	if (bid == NULL || bid[0] == '\0') {
++		return;
++	}
++	for (unsigned i = 0; i < seen_vis_count; i++) {
++		if (strcmp(seen_vis_bids[i], bid) == 0) {
++			return;
++		}
++	}
++	if (seen_vis_count < 64) {
++		strncpy(seen_vis_bids[seen_vis_count], bid, sizeof(seen_vis_bids[0]) - 1);
++		seen_vis_bids[seen_vis_count][sizeof(seen_vis_bids[0]) - 1] = '\0';
++		seen_vis_count++;
++	}
++	static bool in_log;
++	if (in_log) {
++		return;
++	}
++	in_log = true;
++	long long st_sz = -1, dyn_sz = -1, sh_sz = -1;
++	SEL s_resp = sel_registerName("respondsToSelector:");
++	SEL s_st = sel_registerName("staticSize");
++	SEL s_dyn = sel_registerName("dynamicSize");
++	SEL s_sh = sel_registerName("sharedDataSize");
++	if (((bool (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_st)) {
++		st_sz = ((long long (*)(id, SEL))objc_msgSend)(self, s_st);
++	}
++	if (((bool (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_dyn)) {
++		dyn_sz = ((long long (*)(id, SEL))objc_msgSend)(self, s_dyn);
++	}
++	if (((bool (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_sh)) {
++		sh_sz = ((long long (*)(id, SEL))objc_msgSend)(self, s_sh);
++	}
++	say("redwood: storage app visible: %s static=%lld dyn=%lld shared=%lld path=%s\n",
++	    bid, st_sz, dyn_sz, sh_sz, path ? path : "?");
++	in_log = false;
++}
++
++static bool
++hook_app_user_visible(id self, SEL _cmd)
++{
++	bool orig = orig_app_user_visible ? orig_app_user_visible(self, _cmd) : false;
++	if (orig) {
++		return true;
++	}
++	char bid[128] = { 0 };
++	char path[512] = { 0 };
++	if (!is_container_third_party_app(self, bid, sizeof(bid), path, sizeof(path))) {
++		return false;
++	}
++	typedef bool (*resp_fn)(id, SEL, SEL);
++	SEL s_resp = sel_registerName("respondsToSelector:");
++	SEL s_fh = sel_registerName("forceHidden");
++	if (((resp_fn)objc_msgSend)(self, s_resp, s_fh) &&
++	    ((bool (*)(id, SEL))objc_msgSend)(self, s_fh)) {
++		return false;
++	}
++	SEL s_name = sel_registerName("name");
++	SEL s_len = sel_registerName("length");
++	if (((resp_fn)objc_msgSend)(self, s_resp, s_name)) {
++		id nm = ((id (*)(id, SEL))objc_msgSend)(self, s_name);
++		if (nm == nil || ((unsigned long (*)(id, SEL))objc_msgSend)(nm, s_len) == 0) {
++			return false;
++		}
++	}
++	log_visible_override(self, bid, path);
++	return true;
++}
++
++static bool
++hook_app_is_system_app(id self, SEL _cmd)
++{
++	if (is_container_third_party_app(self, NULL, 0, NULL, 0)) {
++		return false;
++	}
++	return orig_app_is_system_app ? orig_app_is_system_app(self, _cmd) : false;
++}
++
++static bool
++hook_app_is_user_app(id self, SEL _cmd)
++{
++	if (is_container_third_party_app(self, NULL, 0, NULL, 0)) {
++		return true;
++	}
++	return orig_app_is_user_app ? orig_app_is_user_app(self, _cmd) : false;
++}
++
++static bool
++hook_app_is_apple(id self, SEL _cmd)
++{
++	if (is_container_third_party_app(self, NULL, 0, NULL, 0)) {
++		return false;
++	}
++	return orig_app_is_apple ? orig_app_is_apple(self, _cmd) : false;
++}
++
++static id (*orig_update_apps_fn)(id self, SEL _cmd, id previous, id usageBundles, id skipBlock);
++
++static id
++hook_update_apps_fn(id self, SEL _cmd, id previous, id usageBundles, id skipBlock)
++{
++	(void)skipBlock;
++	bool (^keepAll)(id) = ^bool(id record) {
++		(void)record;
++		return false;
++	};
++	if (orig_update_apps_fn == NULL) {
++		return nil;
++	}
++	return orig_update_apps_fn(self, _cmd, previous, usageBundles, (id)keepAll);
++}
++
++static void
++try_install_app_visibility_hooks(void)
++{
++	if (app_vis_hooks_installed) {
++		return;
++	}
++	Class cls = objc_getClass("STStorageApp");
++	if (cls == Nil) {
++		return;
++	}
++	Method m_uv = class_getInstanceMethod(cls, sel_registerName("userVisible"));
++	Method m_sys = class_getInstanceMethod(cls, sel_registerName("isSystemApp"));
++	Method m_usr = class_getInstanceMethod(cls, sel_registerName("isUserApp"));
++	Method m_apl = class_getInstanceMethod(cls, sel_registerName("isApple"));
++
++	if (m_uv != NULL) {
++		orig_app_user_visible = (bool (*)(id, SEL))method_setImplementation(m_uv, (IMP)hook_app_user_visible);
++	}
++	if (m_sys != NULL) {
++		orig_app_is_system_app = (bool (*)(id, SEL))method_setImplementation(m_sys, (IMP)hook_app_is_system_app);
++	}
++	if (m_usr != NULL) {
++		orig_app_is_user_app = (bool (*)(id, SEL))method_setImplementation(m_usr, (IMP)hook_app_is_user_app);
++	}
++	if (m_apl != NULL) {
++		orig_app_is_apple = (bool (*)(id, SEL))method_setImplementation(m_apl, (IMP)hook_app_is_apple);
++	}
++	if (m_uv == NULL) {
++		return;
++	}
++	app_vis_hooks_installed = true;
++	say("redwood: app visibility hooks installed (uv=%p sys=%p usr=%p apl=%p)\n",
++	    orig_app_user_visible, orig_app_is_system_app, orig_app_is_user_app, orig_app_is_apple);
++
++	Class dm = objc_getClass("STStorageDataManager");
++	if (dm != Nil) {
++		Method um = class_getClassMethod(dm,
++		    sel_registerName("updateAppsWithPrevious:usageBundles:skipAppRecordBlock:"));
++		if (um != NULL) {
++			orig_update_apps_fn = (id (*)(id, SEL, id, id, id))method_setImplementation(
++			    um, (IMP)hook_update_apps_fn);
++			say("redwood: app-record skip hook installed orig=%p\n", orig_update_apps_fn);
++		} else {
++			say("redwood: app-record skip hook NOT FOUND\n");
++		}
++	}
++}
++
+ static void
+ try_install_storage_hooks(void)
+ {
++	try_install_app_visibility_hooks();
+ 	if (storage_hooks_installed) {
+ 		return;
+ 	}
