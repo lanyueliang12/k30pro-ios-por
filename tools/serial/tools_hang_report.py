@@ -63,19 +63,24 @@ def stream_for(lines, fence, iova, seg):
         if not m:
             continue
         off = 0 if m.group(1) == '0' else int(m.group(1), 16)
-        words = [int(x, 16) for x in m.group(2).split(',') if x]
+        try:
+            words = [int(x, 16) for x in m.group(2).rstrip().rstrip(',').split(',')]
+        except ValueError:
+            continue
         chunks.setdefault(off, words)
     if not chunks:
         return None
-    n = max(off + len(w) for off, w in chunks.items())
-    buf = [0] * n
-    for off, words in chunks.items():
-        for i, v in enumerate(words):
-            buf[off + i] = v
+    # A missing serial line is a gap, not a run of zero-valued GPU commands.
+    buf = []
+    for off, words in sorted(chunks.items()):
+        if off > len(buf):
+            break
+        buf.extend(words[len(buf) - off:])
     return buf
 
 
 def decode(buf):
+    operands_needed = {0x38: 3, 0x3d: 3, 0x47: 2}
     q, draws, marks, conds, ops = 0, [], [], [], defaultdict(int)
     while q < len(buf):
         h = buf[q]
@@ -83,10 +88,13 @@ def decode(buf):
         if kind == 0x70000000:
             op = (h >> 16) & 0x7f
             cnt = h & 0x3fff
+            # Never read operands past the packet boundary or a cut-off dump.
+            if q + cnt >= len(buf) or cnt < operands_needed.get(op, 0):
+                break
             ops[op] += 1
             if op == 0x38:
                 draws.append((len(draws) + 1, q, buf[q + 3]))
-            elif op == 0x3d and cnt >= 3:
+            elif op == 0x3d:
                 marks.append((q, buf[q + 3]))
             elif op == 0x47:
                 conds.append((q, buf[q + 1], buf[q + 2]))
@@ -101,7 +109,7 @@ def decode(buf):
             q += 1
         else:
             break
-    return draws, marks, conds, ops
+    return draws, marks, conds, ops, q == len(buf)
 
 
 def draworder(lines):
@@ -147,7 +155,11 @@ def main():
     if buf is None:
         print('no IBW chunks for that IB')
         return 0
-    draws, marks, conds, ops = decode(buf)
+    draws, marks, conds, ops, decoded = decode(buf)
+    complete = decoded and len(buf) == dwords
+    if not complete:
+        print('incomplete IB stream: %d of %d dwords captured; skipping CB match' %
+              (len(buf), dwords))
     print('stream: %d dwords, %d draws, %d markers, %d CP_MEM_WRITE' % (len(buf), len(draws), len(marks), ops.get(0x3d, 0)))
     print('cond blocks:', [(q, hex(c), d) for q, c, d in conds])
     print('ops:', {hex(k): v for k, v in sorted(ops.items())})
@@ -156,7 +168,7 @@ def main():
 
     seqs, pipes = draworder(lines)
     seq = [d[2] for d in draws]
-    match = [cb for cb, (_, cs) in seqs.items() if cs == seq]
+    match = [cb for cb, (_, cs) in seqs.items() if cs == seq] if complete else []
     print('matching CBs by draw counts:', match[-3:])
     if match and drawmark:
         cb = match[-1]
@@ -170,7 +182,7 @@ def main():
                   (cb, num, name.split('#')[0], cnt, ptr))
             if info:
                 print('  ', info[:220])
-        if idx >= 1:
+        if 1 <= idx < len(ents):
             num, name, cnt = ents[idx - 1]
             vid = int(name.split('#')[1]) if '#' in name else 0
             ptr = pipes.get(cb, {}).get(vid, ('?',))[0]
